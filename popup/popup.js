@@ -6,14 +6,21 @@ document.addEventListener('DOMContentLoaded', () => {
     const btnSolveAllIcon = document.getElementById('btn-solve-all-icon');
     const btnSolveAllLabel = btnSolveAll?.querySelector('.btn-solve-all-label');
     const solveAllProgressEl = document.getElementById('solve-all-progress');
+    const btnWalkModule = document.getElementById('btn-walk-module');
+    const btnWalkModuleIcon = document.getElementById('btn-walk-module-icon');
+    const btnWalkModuleLabel = btnWalkModule?.querySelector('.btn-walk-module-label');
+    const walkerProgressEl = document.getElementById('walker-progress');
     const stealthBar = document.getElementById('stealth-shortcut-bar');
     const stealthStateEl = document.getElementById('stealth-state');
     const settingsModal = document.getElementById('settings-modal');
 
     const ICON_SOLVE_ALL = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>';
+    const ICON_WALK_PLAY = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 12 5 21 5 3"/></svg>';
     const ICON_STOP_SOLVE = '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" stroke="none"><rect x="5" y="5" width="14" height="14" rx="2.5"/></svg>';
     let isSolvingAllActive = false;
+    let isWalkingModuleActive = false;
     let solveAllStartFallbackTimer = null;
+    let walkerStartFallbackTimer = null;
     
     const btnOpenSettings = document.getElementById('btn-open-settings');
     const btnCloseSettings = document.getElementById('btn-close-settings');
@@ -49,6 +56,11 @@ document.addEventListener('DOMContentLoaded', () => {
         stealthStateEl.textContent = enabled ? '• HIDDEN' : '';
     };
 
+    const syncActionButtonsDisabled = () => {
+        if (btnSolveAll) btnSolveAll.disabled = isWalkingModuleActive;
+        if (btnWalkModule) btnWalkModule.disabled = isSolvingAllActive;
+    };
+
     const updateSolveAllUi = (isSolving, statusText = '') => {
         isSolvingAllActive = !!isSolving;
         if (solveAllStartFallbackTimer) {
@@ -58,7 +70,6 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!btnSolveAll) return;
 
         btnSolveAll.classList.remove('solving');
-        btnSolveAll.disabled = false;
 
         if (isSolvingAllActive) {
             btnSolveAll.classList.add('is-stopping');
@@ -77,15 +88,53 @@ document.addEventListener('DOMContentLoaded', () => {
                 solveAllProgressEl.classList.remove('visible');
             }
         }
+        syncActionButtonsDisabled();
+    };
+
+    const updateWalkerUi = (isWalking, statusText = '') => {
+        isWalkingModuleActive = !!isWalking;
+        if (walkerStartFallbackTimer) {
+            clearTimeout(walkerStartFallbackTimer);
+            walkerStartFallbackTimer = null;
+        }
+        if (!btnWalkModule) return;
+
+        btnWalkModule.classList.remove('walking-start');
+
+        if (isWalkingModuleActive) {
+            btnWalkModule.classList.add('is-stopping');
+            if (btnWalkModuleIcon) btnWalkModuleIcon.innerHTML = ICON_STOP_SOLVE;
+            if (btnWalkModuleLabel) btnWalkModuleLabel.textContent = 'Stop Module Walker';
+            if (walkerProgressEl) {
+                walkerProgressEl.textContent = statusText || 'Auto-completing module... (Esc to stop)';
+                walkerProgressEl.classList.add('visible', 'running');
+            }
+        } else {
+            btnWalkModule.classList.remove('is-stopping');
+            if (btnWalkModuleIcon) btnWalkModuleIcon.innerHTML = ICON_WALK_PLAY;
+            if (btnWalkModuleLabel) btnWalkModuleLabel.textContent = 'Auto-Complete Module';
+            if (walkerProgressEl) {
+                walkerProgressEl.classList.remove('running');
+                if (statusText) {
+                    walkerProgressEl.textContent = statusText;
+                    walkerProgressEl.classList.add('visible');
+                } else {
+                    walkerProgressEl.textContent = '';
+                    walkerProgressEl.classList.remove('visible');
+                }
+            }
+        }
+        syncActionButtonsDisabled();
     };
 
     chrome.storage.local.get(
-        ['autoSolveEnabled', 'aiModeEnabled', 'stealthMode', 'isSolvingAll', 'solveAllStatus', 'apiKey', 'aiProvider', 'aiModel', 'responseLogic'],
+        ['autoSolveEnabled', 'aiModeEnabled', 'stealthMode', 'isSolvingAll', 'solveAllStatus', 'isWalkingModule', 'walkerStatus', 'apiKey', 'aiProvider', 'aiModel', 'responseLogic'],
         (result) => {
             if (autoSolveToggle) autoSolveToggle.checked = result.autoSolveEnabled ?? false;
             if (aiToggle) aiToggle.checked = result.aiModeEnabled ?? false;
             updateStealthIndicator(!!result.stealthMode);
             updateSolveAllUi(!!result.isSolvingAll, result.solveAllStatus || '');
+            updateWalkerUi(!!result.isWalkingModule, result.walkerStatus || '');
             
             // Settings Modal fields
             if (apiKeyInput) apiKeyInput.value = result.apiKey || '';
@@ -110,6 +159,14 @@ document.addEventListener('DOMContentLoaded', () => {
         ) {
             chrome.storage.local.get(['isSolvingAll', 'solveAllStatus'], (res) => {
                 updateSolveAllUi(!!res?.isSolvingAll, res?.solveAllStatus || '');
+            });
+        }
+        if (
+            Object.prototype.hasOwnProperty.call(changes, 'isWalkingModule') ||
+            Object.prototype.hasOwnProperty.call(changes, 'walkerStatus')
+        ) {
+            chrome.storage.local.get(['isWalkingModule', 'walkerStatus'], (res) => {
+                updateWalkerUi(!!res?.isWalkingModule, res?.walkerStatus || '');
             });
         }
     });
@@ -223,6 +280,47 @@ document.addEventListener('DOMContentLoaded', () => {
                 updateSolveAllUi(false, '');
             }
         }, 1200);
+    });
+
+    // ── Auto-Complete Module / Stop Walker Action ──
+    btnWalkModule?.addEventListener('click', () => {
+        if (isWalkingModuleActive) {
+            chrome.storage.local.set({ isWalkingModule: false, walkerStatus: '' });
+            chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+                if (tabs[0]?.id) {
+                    chrome.tabs.sendMessage(tabs[0].id, {
+                        type: 'STOP_MODULE_WALKER',
+                        action: 'STOP_MODULE_WALKER'
+                    }).catch(() => { });
+                }
+            });
+            updateWalkerUi(false, '');
+            return;
+        }
+
+        if (isSolvingAllActive) return;
+
+        chrome.storage.local.set({ walkerStatus: '' });
+        chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+            if (tabs[0]?.id) {
+                chrome.tabs.sendMessage(tabs[0].id, {
+                    type: 'START_MODULE_WALKER',
+                    action: 'START_MODULE_WALKER'
+                }).catch(() => { });
+            }
+        });
+
+        btnWalkModule.classList.add('walking-start');
+        if (btnWalkModuleLabel) btnWalkModuleLabel.textContent = 'Starting...';
+
+        if (walkerStartFallbackTimer) clearTimeout(walkerStartFallbackTimer);
+        walkerStartFallbackTimer = setTimeout(() => {
+            if (!isWalkingModuleActive) {
+                chrome.storage.local.get(['walkerStatus'], (res) => {
+                    updateWalkerUi(false, res?.walkerStatus || '');
+                });
+            }
+        }, 1400);
     });
 
     function broadcast(action, enabled) {

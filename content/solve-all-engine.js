@@ -48,6 +48,7 @@ const MAX_STUCK_RETRIES = 2;
 
 let activeRunToken = 0;
 let isRunningInThisFrame = false;
+let isManagedByWalker = false;
 let abortRequested = false;
 let listenersInitialized = false;
 
@@ -501,12 +502,16 @@ function showProgressToast(title, message) {
 
 export function stopSolveAllLoop(reason = '', silent = false) {
   const wasRunning = isRunningInThisFrame;
+  const wasManaged = isManagedByWalker;
   abortRequested = true;
   activeRunToken++;
   isRunningInThisFrame = false;
+  isManagedByWalker = false;
 
   if (wasRunning) {
-    updateStorageState(false, '');
+    if (!wasManaged) {
+      updateStorageState(false, '');
+    }
     if (!silent && reason) {
       showProgressToast('Solve All', reason);
     }
@@ -520,7 +525,7 @@ export function initSolveAllGlobalGuards() {
   // Emergency shortcut: Escape immediately stops the Solve All loop
   window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && isRunningInThisFrame) {
-      stopSolveAllLoop('Solve All stopped (Escape).');
+      stopSolveAllLoop('Solve All stopped (Escape).', isManagedByWalker);
     }
   }, true);
 
@@ -535,18 +540,30 @@ export function initSolveAllGlobalGuards() {
   if (browser?.runtime?.id) {
     browser.runtime.onMessage.addListener((req) => {
       if (req?.action === 'STOP_SOLVE_ALL') {
-        stopSolveAllLoop('Solve All stopped.');
+        stopSolveAllLoop('Solve All stopped.', isManagedByWalker);
+      }
+      if (req?.action === 'STOP_MODULE_WALKER' && isRunningInThisFrame) {
+        stopSolveAllLoop('', true);
       }
     });
 
     browser.storage.onChanged.addListener((changes, areaName) => {
+      if (areaName !== 'local') return;
       if (
-        areaName === 'local' &&
         Object.prototype.hasOwnProperty.call(changes, 'isSolvingAll') &&
         changes.isSolvingAll.newValue === false &&
-        isRunningInThisFrame
+        isRunningInThisFrame &&
+        !isManagedByWalker
       ) {
         stopSolveAllLoop('Solve All stopped.');
+      }
+      if (
+        Object.prototype.hasOwnProperty.call(changes, 'isWalkingModule') &&
+        changes.isWalkingModule.newValue === false &&
+        isRunningInThisFrame &&
+        isManagedByWalker
+      ) {
+        stopSolveAllLoop('', true);
       }
     });
   }
@@ -560,18 +577,19 @@ export function initSolveAllGlobalGuards() {
 }
 
 /**
- * Main Auto-Solve & Auto-Advance Loop shared by Native Mode (`ui-manager.js`)
- * and Visual Extractor / Final Exam (`visual-extractor.js`).
+ * Main Auto-Solve & Auto-Advance Loop shared by Native Mode (`ui-manager.js`),
+ * Visual Extractor / Final Exam (`visual-extractor.js`), and Auto-Complete Module (`module-walker-page.js`).
  */
 export async function runAutoSolveAdvanceLoop({
   buttonSelector,
   isAiModeResolver,
-  skipIfNativePresent = false
+  skipIfNativePresent = false,
+  managedByWalker = false
 }) {
   initSolveAllGlobalGuards();
 
-  if (isRunningInThisFrame) return;
-  if (!document?.documentElement) return;
+  if (isRunningInThisFrame) return { solvedCount: 0, aborted: false, skipped: true };
+  if (!document?.documentElement) return { solvedCount: 0, aborted: false, skipped: true };
 
   // Prevent overlap when visual-extractor yields to active native buttons in this frame
   if (skipIfNativePresent) {
@@ -579,18 +597,19 @@ export async function runAutoSolveAdvanceLoop({
     const hasOwnNative = Array.isArray(nativeActions) && nativeActions.some(el => {
       return el && el.isConnected && !isOwnedByAnotherLoadedFrame(el);
     });
-    if (hasOwnNative) return;
+    if (hasOwnNative) return { solvedCount: 0, aborted: false, skipped: true };
   }
 
   // Check whether THIS frame actually has any Solve buttons before claiming the run
   const initialCandidate = findNextUnsolvedButton(buttonSelector, new Set());
   if (!initialCandidate) {
     // Gracefully exit in frames with no buttons (e.g. outer React LMS shell) without modifying storage
-    return;
+    return { solvedCount: 0, aborted: false, skipped: true };
   }
 
   const runToken = ++activeRunToken;
   isRunningInThisFrame = true;
+  isManagedByWalker = !!managedByWalker;
   abortRequested = false;
 
   const processedKeys = new Set();
@@ -600,7 +619,9 @@ export async function runAutoSolveAdvanceLoop({
   let sawMultiQuestionPage = false;
 
   try {
-    updateStorageState(true, 'Starting Solve All...');
+    if (!managedByWalker) {
+      updateStorageState(true, 'Starting Solve All...');
+    }
 
     while (!shouldAbort(runToken) && solvedCount < MAX_QUESTIONS_LIMIT) {
       const nextTarget = findNextUnsolvedButton(buttonSelector, processedKeys);
@@ -611,8 +632,10 @@ export async function runAutoSolveAdvanceLoop({
       const { btn, key } = nextTarget;
       const questionNumber = solvedCount + 1;
       const statusMsg = `Solving question ${questionNumber}...`;
-      updateStorageState(true, statusMsg);
-      showProgressToast('Solve All', statusMsg);
+      if (!managedByWalker) {
+        updateStorageState(true, statusMsg);
+        showProgressToast('Solve All', statusMsg);
+      }
 
       scrollToQuestion(btn);
 
@@ -633,8 +656,9 @@ export async function runAutoSolveAdvanceLoop({
 
       // If AI failed or didn't click (e.g., error or non-letter-only mode), avoid submitting empty answer
       if (solveResult && solveResult.ok === false) {
-        stopSolveAllLoop(`Stopped: ${solveResult.error || 'Failed to solve question.'}`);
-        return;
+        const errText = solveResult.error || 'Failed to solve question.';
+        stopSolveAllLoop(`Stopped: ${errText}`, managedByWalker);
+        return { solvedCount, aborted: true, error: errText };
       }
 
       const isAiMode = typeof isAiModeResolver === 'function' ? await isAiModeResolver() : false;
@@ -741,20 +765,28 @@ export async function runAutoSolveAdvanceLoop({
       if (!(await abortableSleep(cycleDelayMs, runToken))) break;
     }
 
-    if (!shouldAbort(runToken)) {
+    const wasAborted = shouldAbort(runToken);
+    if (!wasAborted && !managedByWalker) {
       const doneMsg =
         solvedCount > 0
           ? `All questions solved! (${solvedCount} completed)`
           : 'No unsolved questions found.';
       showProgressToast('Solve All', doneMsg);
     }
+    return { solvedCount, aborted: wasAborted };
   } catch (err) {
     console.error('NetAcad Pokoe Jos: Solve All error', err);
-    showProgressToast('Solve All Error', err?.message || 'Unexpected error.');
+    if (!managedByWalker) {
+      showProgressToast('Solve All Error', err?.message || 'Unexpected error.');
+    }
+    return { solvedCount, aborted: true, error: err?.message || 'Unexpected error.' };
   } finally {
     if (runToken === activeRunToken) {
       isRunningInThisFrame = false;
-      updateStorageState(false, '');
+      isManagedByWalker = false;
+      if (!managedByWalker) {
+        updateStorageState(false, '');
+      }
     }
   }
 }

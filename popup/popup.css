@@ -189,6 +189,76 @@ input:checked + .slider::before { transform: translateX(16px); }
   display: block;
 }
 
+/* ─── Auto-Complete Module Button ────── */
+.btn-walk-module {
+  width: 100%;
+  margin-top: 0.15rem;
+  padding: 0.65rem 0.9rem;
+  border-radius: 12px;
+  border: 1px solid rgba(16, 185, 129, 0.35);
+  background: linear-gradient(135deg, #10b981, #007aa5);
+  color: #ffffff;
+  font-family: var(--font);
+  font-size: 0.82rem;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  cursor: pointer;
+  box-shadow: 0 4px 16px rgba(16, 185, 129, 0.24);
+  transition: all 0.2s ease;
+}
+.btn-walk-module:hover:not(:disabled) {
+  filter: brightness(1.08);
+  transform: translateY(-1px);
+  box-shadow: 0 6px 20px rgba(16, 185, 129, 0.34);
+}
+.btn-walk-module:active:not(:disabled) {
+  transform: translateY(0);
+}
+.btn-walk-module:disabled,
+.btn-solve-all:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  transform: none;
+  filter: none;
+}
+.btn-walk-module.walking-start {
+  opacity: 0.85;
+  cursor: wait;
+}
+.btn-walk-module.is-stopping {
+  background: linear-gradient(135deg, #ef4444, #f97316);
+  border-color: rgba(248, 113, 113, 0.5);
+  box-shadow: 0 4px 16px rgba(239, 68, 68, 0.32);
+  cursor: pointer;
+}
+.btn-walk-module.is-stopping:hover:not(:disabled) {
+  filter: brightness(1.08);
+  box-shadow: 0 6px 20px rgba(239, 68, 68, 0.42);
+}
+.btn-walk-module-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.walker-progress {
+  display: none;
+  font-size: 0.68rem;
+  color: #34d399;
+  text-align: center;
+  padding: 0.1rem 0.25rem 0;
+  letter-spacing: 0.01em;
+}
+.walker-progress.running {
+  color: #fb923c;
+}
+.walker-progress.visible {
+  display: block;
+}
+
 /* ─── Stealth Shortcut Bar ───────────── */
 .stealth-shortcut-bar {
   display: flex;

@@ -137,6 +137,22 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         }
         return false;
     }
+
+    const relayAction = request.type || request.action;
+    if (
+        relayAction === 'WALK_CURRENT_PAGE' ||
+        relayAction === 'PAGE_WALK_DONE' ||
+        relayAction === 'STOP_MODULE_WALKER'
+    ) {
+        if (sender.tab?.id) {
+            chrome.tabs.sendMessage(sender.tab.id, {
+                ...request,
+                action: relayAction,
+                type: relayAction
+            }).catch(() => { });
+        }
+        return false;
+    }
 });
 
 // Original Curriculum Interceptor

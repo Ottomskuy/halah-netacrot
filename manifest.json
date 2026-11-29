@@ -52,7 +52,9 @@
         "content/visual-extractor.js",
         "content/ai-auto-clicker.js",
         "content/stealth-manager.js",
-        "content/solve-all-engine.js"
+        "content/solve-all-engine.js",
+        "content/module-walker-shell.js",
+        "content/module-walker-page.js"
       ],
       "matches": [
         "https://*.netacad.com/*",
