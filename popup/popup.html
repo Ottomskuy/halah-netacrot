@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>NetAcad Pokoe Jos</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+
+<body>
+  <div class="popup-container">
+
+    <!-- Header -->
+    <header>
+      <div class="logo-section">
+        <div class="logo-circle">
+          <img src="../icons/icon48.png" alt="Logo">
+        </div>
+        <h1>NetAcad <span class="accent">Pokoe Jos</span></h1>
+      </div>
+      <div class="header-actions">
+        <button class="btn-icon" id="btn-open-settings" title="Settings">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.1a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/>
+            <circle cx="12" cy="12" r="3"/>
+          </svg>
+        </button>
+        <div class="status-badge">v0.0.69</div>
+      </div>
+    </header>
+
+    <!-- Core Controls -->
+    <div class="settings-section">
+      <div class="section-title">Core Controls</div>
+      <div class="control-group">
+
+        <!-- Auto-Solve Toggle -->
+        <div class="control-item">
+          <label class="control-info" for="toggle-auto-solve" style="cursor: pointer;">
+            <span class="control-name">Solve &amp; Copy Buttons</span>
+            <span class="control-desc">Inject solver into current page</span>
+          </label>
+          <label class="switch">
+            <input type="checkbox" id="toggle-auto-solve">
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <!-- AI Mode Toggle -->
+        <div class="control-item">
+          <label class="control-info" for="toggle-ai" style="cursor: pointer;">
+            <span class="control-name">AI Mode</span>
+            <span class="control-desc">Use AI for hint, explanation and final exam</span>
+          </label>
+          <label class="switch">
+            <input type="checkbox" id="toggle-ai">
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <!-- Solve All / Stop Solving Action -->
+        <button type="button" class="btn-solve-all" id="btn-solve-all">
+          <span class="btn-solve-all-icon" id="btn-solve-all-icon">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/>
+              <polyline points="22 4 12 14.01 9 11.01"/>
+            </svg>
+          </span>
+          <span class="btn-solve-all-label">Solve All</span>
+        </button>
+        <div class="solve-all-progress" id="solve-all-progress"></div>
+
+      </div>
+    </div>
+
+    <!-- Stealth Mode Shortcut Badge -->
+    <div class="stealth-shortcut-bar" id="stealth-shortcut-bar">
+      <div class="stealth-info">
+        <span class="stealth-dot" id="stealth-dot"></span>
+        <span class="stealth-text">Stealth Mode <span class="stealth-state" id="stealth-state"></span></span>
+      </div>
+      <div class="kbd-combo" title="Press Alt + H on NetAcad to instantly hide/show UI">
+        <kbd>Alt</kbd><span class="kbd-plus">+</span><kbd>H</kbd>
+      </div>
+    </div>
+
+    <!-- Troubleshooting Tip -->
+    <div class="troubleshoot-tip">
+      <span class="tip-icon">💡</span>
+      <p>If there is a problem, try <b>reloading</b> the page.</p>
+    </div>
+
+    <!-- Footer -->
+    <footer>
+      NetAcad Pokoe Jos • BUAT PEMUDA MALAZ
+    </footer>
+
+  </div>
+
+  <!-- Settings Modal — outside container so position:fixed works correctly -->
+  <div class="settings-overlay" id="settings-modal">
+    <div class="modal-card">
+      <div class="modal-header">
+        <span class="modal-title">Configuration</span>
+        <button class="modal-close-btn" id="btn-close-settings">&times;</button>
+      </div>
+
+      <div class="modal-body">
+        <div class="field-group">
+          <label class="field-label">AI Provider</label>
+          <select id="select-provider" class="field-select">
+            <option value="openai" selected>ChatGPT (OpenAI)</option>
+            <option value="gemini">Gemini (Google)</option>
+            <option value="deepseek">DeepSeek</option>
+          </select>
+        </div>
+
+        <div class="field-group">
+          <label class="field-label">Model</label>
+          <select id="select-model" class="field-select"></select>
+        </div>
+
+        <div class="field-group">
+          <label class="field-label">AI Answer Mode</label>
+          <select id="select-response-logic" class="field-select">
+            <option value="brief">Brief (Answer Only)</option>
+            <option value="letter-only" selected>Letter Only (e.g. A, B)</option>
+            <option value="full-academic">Academic (Full Explanation)</option>
+            <option value="hint">Hint Only (No Guided Solution)</option>
+          </select>
+        </div>
+
+        <div class="field-group">
+          <label class="field-label">API Key</label>
+          <div class="key-row">
+            <input type="password" id="input-api-key" class="field-input" placeholder="Paste your API key…" autocomplete="off">
+            <button class="key-reveal-btn" id="btn-reveal" title="Show / Hide">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/>
+                <circle cx="12" cy="12" r="3"/>
+              </svg>
+            </button>
+          </div>
+          <p class="field-hint">Stored locally in your browser via <b>chrome.storage.local</b>.</p>
+        </div>
+
+        <div class="how-to-box">
+          <p class="how-to-title">How to Use</p>
+          <ul>
+            <li>Enable <b>AI Mode</b> for AI‑powered answers.</li>
+            <li>Turn on <b>Solve &amp; Copy Buttons</b> to inject tools into the page.</li>
+            <li>Click <b>Solve</b> on any question or <b>Solve All</b> to auto-solve &amp; advance.</li>
+            <li>Press <b>Esc</b> or click <b>Stop Solving</b> anytime to cancel the loop.</li>
+            <li>Hold <b>Ctrl</b> and hover over a question to instantly get the result.</li>
+            <li>Press <b>Alt + H</b> anytime to toggle <b>Stealth Mode</b> (hide/show all UI).</li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <button class="btn-cancel" id="btn-cancel-settings">Close</button>
+        <button class="btn-save" id="btn-save-settings">Save Settings</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+
+</html>

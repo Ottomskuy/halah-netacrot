@@ -1,0 +1,63 @@
+{
+  "manifest_version": 3,
+  "name": "NetAcad Pokoe Jos",
+  "description": "BUAT PEMUDA MALAZ.",
+  "version": "0.0.69",
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_popup": "popup/popup.html"
+  },
+  "permissions": [
+    "webRequest",
+    "storage",
+    "tabs"
+  ],
+  "host_permissions": [
+    "https://netacad.com/*",
+    "https://www.netacad.com/*",
+    "https://*.netacad.com/*",
+    "https://*.netacad.net/*",
+    "https://api.openai.com/*",
+    "https://api.deepseek.com/*",
+    "https://generativelanguage.googleapis.com/*"
+  ],
+  "background": {
+    "service_worker": "background/background.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://*.netacad.com/*",
+        "https://*.netacad.net/*"
+      ],
+      "js": [
+        "content/loader.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": true
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "content/content.js",
+        "content/domHelper.js",
+        "content/ui-manager.js",
+        "content/ai-toaster.js",
+        "content/visual-extractor.js",
+        "content/ai-auto-clicker.js",
+        "content/stealth-manager.js",
+        "content/solve-all-engine.js"
+      ],
+      "matches": [
+        "https://*.netacad.com/*",
+        "https://*.netacad.net/*"
+      ]
+    }
+  ]
+}
