@@ -21,6 +21,7 @@
     "https://www.netacad.com/*",
     "https://*.netacad.com/*",
     "https://*.netacad.net/*",
+    "https://*.cloudfront.net/*",
     "https://api.openai.com/*",
     "https://api.deepseek.com/*",
     "https://generativelanguage.googleapis.com/*"
@@ -30,6 +31,18 @@
     "type": "module"
   },
   "content_scripts": [
+    {
+      "matches": [
+        "https://*.netacad.com/*",
+        "https://*.netacad.net/*"
+      ],
+      "js": [
+        "content/main-world-bridge.js"
+      ],
+      "world": "MAIN",
+      "run_at": "document_start",
+      "all_frames": true
+    },
     {
       "matches": [
         "https://*.netacad.com/*",
@@ -53,6 +66,8 @@
         "content/ai-auto-clicker.js",
         "content/stealth-manager.js",
         "content/solve-all-engine.js",
+        "content/component-handlers.js",
+        "content/main-world-bridge.js",
         "content/module-walker-shell.js",
         "content/module-walker-page.js"
       ],

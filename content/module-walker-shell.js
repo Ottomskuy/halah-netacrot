@@ -1,13 +1,16 @@
-import { isStealthModeActive, onStealthModeChange } from "./stealth-manager.js";
+import { isStealthModeActive } from "./stealth-manager.js";
 
 const browser = chrome;
 
+export const WALKER_MSG_SOURCE = 'MEOWCAD_WALKER';
+
 const NON_MATERIAL_TITLE_REGEX =
-  /\b(checkpoint\s*exam|final\s*exam|practice\s*final|packet\s*tracer\s*assessment|end\s*of\s*course\s*survey|my\s*knowledge\s*check)\b/i;
+  /\b(checkpoint\s*exam|final\s*(exam|assessment)|practice\s*(final|packet\s*tracer\s*assessment)|end\s*of\s*course\s*survey|my\s*knowledge\s*check|become\s*certified|course\s*feedback|certificate)\b/i;
 
 const PAGE_WALK_TIMEOUT_MS = 90000;
-const PAGE_WALK_RETRY_PING_MS = 3500;
-const CHAPTER_COMPLETE_POLL_MS = 4000;
+const HANDSHAKE_TIMEOUT_MS = 8000;
+const HANDSHAKE_POLL_MS = 400;
+const CHAPTER_COMPLETE_POLL_MS = 5000;
 const MAX_CHAPTER_ATTEMPTS = 2;
 
 let initialized = false;
@@ -16,6 +19,8 @@ let abortRequested = false;
 let activeRunToken = 0;
 let pendingWalkResolver = null;
 let pendingWalkId = null;
+let pendingPongResolver = null;
+let lockedWorkerFrameId = null;
 
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -52,17 +57,34 @@ function showWalkerToast(title, message) {
   } catch (e) { }
 }
 
+export function getCourseContentIframe() {
+  return (
+    document.querySelector('iframe[title="Course content"]') ||
+    document.querySelector('iframe[src*="authoring-resources"]') ||
+    null
+  );
+}
+
 /**
- * Verifies a Course Outline module button represents a study material module
- * (has `span[class*="assignmentIcon"][title="Assignment"]`), never an Exam/Survey/Knowledge Check.
+ * Checks whether the Course content iframe points to a cross-origin external LTI tool
+ * (such as NDG Linux or OpenEDG) rather than NetAcad Adapt.
  */
+export function isExternalLtiIframe(iframe = getCourseContentIframe()) {
+  if (!iframe) return false;
+  const rawSrc = (iframe.getAttribute?.('src') || iframe.src || '').trim();
+  if (!rawSrc || rawSrc === 'about:blank') return false;
+  try {
+    const resolved = new URL(rawSrc, window.location.href);
+    const sameOrigin = resolved.origin === window.location.origin;
+    const isNetAcadHost = /(^|\.)netacad\.(com|net)$/i.test(resolved.hostname);
+    return !sameOrigin && !isNetAcadHost;
+  } catch (e) {
+    return false;
+  }
+}
+
 export function isMaterialModuleButton(moduleBtn) {
   if (!moduleBtn) return false;
-
-  const hasAssignmentIcon = !!moduleBtn.querySelector?.(
-    'span[class*="assignmentIcon"][title="Assignment"], span[class*="assignmentIcon"]'
-  );
-  if (!hasAssignmentIcon) return false;
 
   const nameEl = moduleBtn.querySelector?.('[class*="nodeName"]');
   const titleText = (nameEl?.textContent || moduleBtn.textContent || '').replace(/\s+/g, ' ').trim();
@@ -70,7 +92,17 @@ export function isMaterialModuleButton(moduleBtn) {
     return false;
   }
 
-  return true;
+  const hasAssignmentIcon = !!moduleBtn.querySelector?.(
+    'span[class*="assignmentIcon"][title="Assignment"], span[class*="assignmentIcon"]'
+  );
+  const hasProgressBar = !!moduleBtn.querySelector?.('[class*="progressBar"][data-percentage]');
+  if (hasAssignmentIcon || hasProgressBar) {
+    return true;
+  }
+
+  const container = getChapterContainerForModule(moduleBtn);
+  const chapters = getChaptersInContainer(container);
+  return chapters.length > 0;
 }
 
 export function getModulePercentage(moduleBtn) {
@@ -86,12 +118,18 @@ export function getModulePercentage(moduleBtn) {
   return match ? parseInt(match[1], 10) : 0;
 }
 
+/**
+ * Language-agnostic chapter completion check: prioritizes `img[src*="ico_completed.svg"]`,
+ * then falls back to `alt="completed"`.
+ */
 export function isChapterCompleted(chapterBtn) {
   if (!chapterBtn) return false;
-  const completedImg = chapterBtn.querySelector?.(
-    '[class*="subModuleStatus"] img[alt="completed"], img[alt="completed"], img[src*="ico_completed.svg"]'
+  const byIconSrc = chapterBtn.querySelector?.('img[src*="ico_completed.svg"]');
+  if (byIconSrc) return true;
+  const byAlt = chapterBtn.querySelector?.(
+    '[class*="subModuleStatus"] img[alt="completed"], img[alt="completed"]'
   );
-  return !!completedImg;
+  return !!byAlt;
 }
 
 function isChapterActive(chapterBtn) {
@@ -111,86 +149,21 @@ function getChapterTitle(chapterBtn) {
 }
 
 function getShortChapterLabel(title) {
-  const m = title.match(/^(\d+\.\d+)/);
+  const m = title.match(/^(\d+(?:\.\d+)*)/);
   return m ? m[1] : title.slice(0, 24);
 }
 
 /**
- * Opens the Course Outline sidebar if collapsed on narrow viewports.
+ * Structural chapter key resilient against duplicate `id="submodule-button-<moduleUuid>"` IDs.
  */
-async function ensureOutlineOpen(runToken) {
-  const outlineRoot = () => document.querySelector('#course-outline [role="tree"]');
-  const hasNodes = () => document.querySelectorAll('#course-outline button[id^="node-button-"][role="treeitem"]').length > 0;
-
-  if (outlineRoot() && hasNodes()) return true;
-
-  const buttons = Array.from(document.querySelectorAll('button'));
-  const toggleBtn = buttons.find(btn => {
-    const aria = (btn.getAttribute('aria-label') || '').trim();
-    const title = (btn.getAttribute('title') || '').trim();
-    const text = (btn.textContent || '').trim();
-    return /toggle\s*outline/i.test(`${aria} ${title} ${text}`);
-  });
-
-  if (toggleBtn) {
-    toggleBtn.click();
-  }
-
-  const start = Date.now();
-  while (Date.now() - start < 3000) {
-    if (shouldAbort(runToken)) return false;
-    if (outlineRoot() && hasNodes()) return true;
-    await sleep(150);
-  }
-
-  return !!(outlineRoot() && hasNodes());
-}
-
-/**
- * Selects the active material module (or first incomplete material module).
- * Rejects Exam / Survey / Knowledge Check pages cleanly.
- */
-export function findTargetMaterialModule() {
-  const moduleBtns = Array.from(
-    document.querySelectorAll('#course-outline button[id^="node-button-"][role="treeitem"]')
-  );
-
-  if (moduleBtns.length === 0) {
-    return { error: 'Course Outline tidak ditemukan. Buka halaman modul NetAcad.' };
-  }
-
-  // Check currently expanded module first
-  const expandedBtns = moduleBtns.filter(btn => btn.getAttribute('aria-expanded') === 'true');
-  if (expandedBtns.length > 0) {
-    const expandedMaterial = expandedBtns.find(isMaterialModuleButton);
-    if (expandedMaterial) {
-      return { moduleBtn: expandedMaterial };
-    }
-    return { error: 'Buka modul materi terlebih dahulu (Exam/Survey dilewati).' };
-  }
-
-  // If user is currently viewing a non-material page (e.g. Checkpoint Exam) with nothing expanded
-  if (NON_MATERIAL_TITLE_REGEX.test(document.title || '')) {
-    return { error: 'Buka modul materi terlebih dahulu (Exam/Survey dilewati).' };
-  }
-
-  // Otherwise pick the first incomplete material module
-  const materialModules = moduleBtns.filter(isMaterialModuleButton);
-  if (materialModules.length === 0) {
-    return { error: 'Buka modul materi terlebih dahulu.' };
-  }
-
-  const incomplete = materialModules.find(btn => getModulePercentage(btn) < 100);
-  if (!incomplete) {
-    return { alreadyComplete: true, moduleBtn: materialModules[0] };
-  }
-
-  return { moduleBtn: incomplete };
+export function getChapterKey(moduleIndex, chapterIndex, chapterBtn) {
+  const normName = getChapterTitle(chapterBtn).toLowerCase();
+  return `${moduleIndex}:${chapterIndex}:${normName}`;
 }
 
 function getChapterContainerForModule(moduleBtn) {
   if (!moduleBtn) return null;
-  const controlsId = moduleBtn.getAttribute('aria-controls');
+  const controlsId = moduleBtn.getAttribute?.('aria-controls');
   if (controlsId) {
     const byId = document.getElementById(controlsId);
     if (byId) return byId;
@@ -203,8 +176,92 @@ function getChapterContainerForModule(moduleBtn) {
   return wrapper?.parentElement?.querySelector?.('div[role="group"][class*="subSection"]') || null;
 }
 
-async function ensureModuleExpandedAndGetChapters(moduleId, runToken) {
-  let moduleBtn = document.getElementById(moduleId);
+function getChaptersInContainer(container) {
+  if (!container) return [];
+  return Array.from(
+    container.querySelectorAll(
+      'button[class*="subModuleBtn"][role="treeitem"], button[id^="submodule-button-"][role="treeitem"]'
+    )
+  );
+}
+
+function getAllModuleButtons() {
+  return Array.from(
+    document.querySelectorAll('#course-outline button[id^="node-button-"][role="treeitem"]')
+  );
+}
+
+async function ensureOutlineOpen(runToken) {
+  const outlineRoot = () => document.querySelector('#course-outline [role="tree"]');
+  const hasNodes = () => getAllModuleButtons().length > 0;
+
+  if (outlineRoot() && hasNodes()) return true;
+
+  const buttons = Array.from(document.querySelectorAll('button'));
+  const toggleBtn = buttons.find(btn => {
+    const aria = (btn.getAttribute('aria-label') || '').trim();
+    const title = (btn.getAttribute('title') || '').trim();
+    const text = (btn.textContent || '').trim();
+    return /toggle\s*outline/i.test(`${aria} ${title} ${text}`);
+  });
+
+  if (toggleBtn) toggleBtn.click();
+
+  const start = Date.now();
+  while (Date.now() - start < 3000) {
+    if (shouldAbort(runToken)) return false;
+    if (outlineRoot() && hasNodes()) return true;
+    await sleep(150);
+  }
+
+  return !!(outlineRoot() && hasNodes());
+}
+
+/**
+ * Strictly selects ONE active/open material module (or first incomplete material module).
+ */
+export function findTargetMaterialModule() {
+  const moduleBtns = getAllModuleButtons();
+  if (moduleBtns.length === 0) {
+    return { error: 'Course Outline not found. Open a NetAcad module page.' };
+  }
+
+  const expandedIndices = [];
+  moduleBtns.forEach((btn, idx) => {
+    if (btn.getAttribute('aria-expanded') === 'true') expandedIndices.push(idx);
+  });
+
+  if (expandedIndices.length > 0) {
+    for (const idx of expandedIndices) {
+      if (isMaterialModuleButton(moduleBtns[idx])) {
+        return { moduleBtn: moduleBtns[idx], moduleIndex: idx };
+      }
+    }
+    return { error: 'Open a material module first (Exams/Surveys skipped).' };
+  }
+
+  if (NON_MATERIAL_TITLE_REGEX.test(document.title || '')) {
+    return { error: 'Open a material module first (Exams/Surveys skipped).' };
+  }
+
+  const materialEntries = moduleBtns
+    .map((btn, moduleIndex) => ({ btn, moduleIndex }))
+    .filter(({ btn }) => isMaterialModuleButton(btn));
+
+  if (materialEntries.length === 0) {
+    return { error: 'Open a material module first.' };
+  }
+
+  const incomplete = materialEntries.find(({ btn }) => getModulePercentage(btn) < 100);
+  if (!incomplete) {
+    return { alreadyComplete: true, moduleBtn: materialEntries[0].btn, moduleIndex: materialEntries[0].moduleIndex };
+  }
+
+  return incomplete;
+}
+
+async function ensureModuleExpandedAndGetChapters(moduleIndex, runToken) {
+  let moduleBtn = getAllModuleButtons()[moduleIndex];
   if (!moduleBtn) return [];
 
   if (moduleBtn.getAttribute('aria-expanded') !== 'true') {
@@ -212,38 +269,97 @@ async function ensureModuleExpandedAndGetChapters(moduleId, runToken) {
     const start = Date.now();
     while (Date.now() - start < 2800) {
       if (shouldAbort(runToken)) return [];
-      moduleBtn = document.getElementById(moduleId);
-      const container = getChapterContainerForModule(moduleBtn);
-      const chapters = container
-        ? Array.from(container.querySelectorAll('button[id^="submodule-button-"][role="treeitem"]'))
-        : [];
+      moduleBtn = getAllModuleButtons()[moduleIndex];
+      const chapters = getChaptersInContainer(getChapterContainerForModule(moduleBtn));
       if (chapters.length > 0) return chapters;
       await sleep(150);
     }
   }
 
-  moduleBtn = document.getElementById(moduleId);
-  const container = getChapterContainerForModule(moduleBtn);
-  return container
-    ? Array.from(container.querySelectorAll('button[id^="submodule-button-"][role="treeitem"]'))
-    : [];
+  moduleBtn = getAllModuleButtons()[moduleIndex];
+  return getChaptersInContainer(getChapterContainerForModule(moduleBtn));
+}
+
+function postToContentIframe(payload) {
+  const iframe = getCourseContentIframe();
+  if (iframe?.contentWindow && !isExternalLtiIframe(iframe)) {
+    try {
+      iframe.contentWindow.postMessage(
+        { source: WALKER_MSG_SOURCE, ...payload },
+        window.location.origin
+      );
+      return true;
+    } catch (e) { }
+  }
+  return false;
 }
 
 /**
- * Dispatches WALK_CURRENT_PAGE through background.js relay to the Course content iframe
- * and awaits PAGE_WALK_DONE (with 1 retry ping if iframe was still loading).
+ * Handshakes with the Course content iframe (`PING_PAGE_WORKER` -> `PONG_PAGE_WORKER`)
+ * and locks `lockedWorkerFrameId` so micro-iframes never hijack `WALK_CURRENT_PAGE`.
  */
+function handshakePageWorker(runToken) {
+  return new Promise((resolve) => {
+    const start = Date.now();
+    let settled = false;
+    let pollTimer = null;
+
+    const finish = (res) => {
+      if (settled) return;
+      settled = true;
+      if (pollTimer) clearInterval(pollTimer);
+      pendingPongResolver = null;
+      resolve(res);
+    };
+
+    pendingPongResolver = (msg) => {
+      if (typeof msg?.workerFrameId === 'number' && msg.workerFrameId > 0) {
+        lockedWorkerFrameId = msg.workerFrameId;
+      }
+      finish({ ok: true, workerFrameId: lockedWorkerFrameId });
+    };
+
+    const sendPing = () => {
+      if (settled || shouldAbort(runToken)) {
+        finish({ ok: false, aborted: true });
+        return;
+      }
+      if (isExternalLtiIframe()) {
+        finish({ ok: false, externalLti: true });
+        return;
+      }
+      if (Date.now() - start >= HANDSHAKE_TIMEOUT_MS) {
+        finish({ ok: false, timedOut: true });
+        return;
+      }
+
+      const pingPayload = {
+        type: 'PING_PAGE_WORKER',
+        action: 'PING_PAGE_WORKER',
+        targetFrameId: lockedWorkerFrameId || undefined
+      };
+      postToContentIframe(pingPayload);
+      if (browser?.runtime?.id) {
+        try {
+          browser.runtime.sendMessage(pingPayload).catch?.(() => { });
+        } catch (e) { }
+      }
+    };
+
+    sendPing();
+    pollTimer = setInterval(sendPing, HANDSHAKE_POLL_MS);
+  });
+}
+
 function requestIframeWalk(walkId, chapterTitle, runToken) {
   return new Promise((resolve) => {
     let settled = false;
-    let resendTimer = null;
     let timeoutTimer = null;
     let abortPoll = null;
 
     const finish = (result) => {
       if (settled) return;
       settled = true;
-      if (resendTimer) clearTimeout(resendTimer);
       if (timeoutTimer) clearTimeout(timeoutTimer);
       if (abortPoll) clearInterval(abortPoll);
       if (pendingWalkId === walkId) {
@@ -256,27 +372,25 @@ function requestIframeWalk(walkId, chapterTitle, runToken) {
     pendingWalkId = walkId;
     pendingWalkResolver = finish;
 
-    const sendWalk = () => {
-      if (settled || shouldAbort(runToken)) return;
-      try {
-        browser.runtime.sendMessage({
-          type: 'WALK_CURRENT_PAGE',
-          action: 'WALK_CURRENT_PAGE',
-          walkId,
-          chapterTitle,
-          isMaterialModule: true
-        }).catch?.(() => { });
-      } catch (e) { }
+    const walkPayload = {
+      type: 'WALK_CURRENT_PAGE',
+      action: 'WALK_CURRENT_PAGE',
+      walkId,
+      chapterTitle,
+      isMaterialModule: true,
+      targetFrameId: lockedWorkerFrameId || undefined
     };
 
-    sendWalk();
-
-    // Resend once after 3.5s in case iframe was still finishing initial module load
-    resendTimer = setTimeout(() => {
-      if (!settled && !shouldAbort(runToken)) {
-        sendWalk();
-      }
-    }, PAGE_WALK_RETRY_PING_MS);
+    const sentDirect = postToContentIframe(walkPayload);
+    if (!sentDirect && browser?.runtime?.id) {
+      try {
+        browser.runtime.sendMessage(walkPayload).catch?.(() => { });
+      } catch (e) { }
+    } else if (browser?.runtime?.id && lockedWorkerFrameId) {
+      try {
+        browser.runtime.sendMessage(walkPayload).catch?.(() => { });
+      } catch (e) { }
+    }
 
     timeoutTimer = setTimeout(() => {
       finish({ walkId, timedOut: true, allComplete: false, remainingCount: -1 });
@@ -296,6 +410,11 @@ export function stopModuleWalker(reason = '', silent = false, broadcastStop = tr
   activeRunToken++;
   isWalking = false;
 
+  if (pendingPongResolver) {
+    const fn = pendingPongResolver;
+    pendingPongResolver = null;
+    fn({ ok: false, aborted: true });
+  }
   if (pendingWalkResolver) {
     const resolveFn = pendingWalkResolver;
     pendingWalkResolver = null;
@@ -305,14 +424,17 @@ export function stopModuleWalker(reason = '', silent = false, broadcastStop = tr
 
   if (wasWalking) {
     updateWalkerStorage(false, '');
-    if (broadcastStop && browser?.runtime?.id) {
-      try {
-        browser.runtime.sendMessage({
-          type: 'STOP_MODULE_WALKER',
-          action: 'STOP_MODULE_WALKER',
-          reason
-        }).catch?.(() => { });
-      } catch (e) { }
+    if (broadcastStop) {
+      postToContentIframe({ type: 'STOP_MODULE_WALKER', action: 'STOP_MODULE_WALKER', reason });
+      if (browser?.runtime?.id) {
+        try {
+          browser.runtime.sendMessage({
+            type: 'STOP_MODULE_WALKER',
+            action: 'STOP_MODULE_WALKER',
+            reason
+          }).catch?.(() => { });
+        } catch (e) { }
+      }
     }
     if (!silent && reason) {
       showWalkerToast('Auto-Complete Module', reason);
@@ -327,18 +449,19 @@ export async function startModuleWalker() {
   const runToken = ++activeRunToken;
   isWalking = true;
   abortRequested = false;
+  lockedWorkerFrameId = null;
 
   const attemptsByChapter = new Map();
   const skippedChapters = new Set();
 
   try {
-    updateWalkerStorage(true, 'Memeriksa Course Outline...');
+    updateWalkerStorage(true, 'Checking Course Outline...');
 
     const outlineReady = await ensureOutlineOpen(runToken);
     if (shouldAbort(runToken)) return;
 
     if (!outlineReady) {
-      const msg = 'Buka halaman modul NetAcad terlebih dahulu.';
+      const msg = 'Open a NetAcad module page first.';
       updateWalkerStorage(false, msg);
       showWalkerToast('Auto-Complete Module', msg);
       return;
@@ -352,84 +475,121 @@ export async function startModuleWalker() {
     }
 
     if (target.alreadyComplete || getModulePercentage(target.moduleBtn) >= 100) {
-      const msg = 'Module sudah 100% selesai!';
+      const msg = 'Module completed!';
       updateWalkerStorage(false, msg);
       showWalkerToast('Auto-Complete Module', msg);
       return;
     }
 
-    const moduleId = target.moduleBtn.id;
-    const initialChapters = await ensureModuleExpandedAndGetChapters(moduleId, runToken);
+    // Strict single-module scope: stay locked to `moduleIndex` and stop once completed
+    const moduleIndex = target.moduleIndex;
+    const initialChapters = await ensureModuleExpandedAndGetChapters(moduleIndex, runToken);
     if (shouldAbort(runToken)) return;
 
     if (initialChapters.length === 0) {
-      const msg = 'Tidak ada bab yang ditemukan pada modul ini.';
+      const msg = 'No chapters found in this module.';
       updateWalkerStorage(false, msg);
       showWalkerToast('Auto-Complete Module', msg);
       return;
     }
 
     while (!shouldAbort(runToken)) {
-      const liveModuleBtn = document.getElementById(moduleId);
+      const liveModuleBtn = getAllModuleButtons()[moduleIndex];
       if (!liveModuleBtn || !isMaterialModuleButton(liveModuleBtn)) break;
 
       if (getModulePercentage(liveModuleBtn) >= 100) {
         break;
       }
 
-      const chapters = await ensureModuleExpandedAndGetChapters(moduleId, runToken);
+      const chapters = await ensureModuleExpandedAndGetChapters(moduleIndex, runToken);
       if (shouldAbort(runToken) || chapters.length === 0) break;
 
       const totalCount = chapters.length;
       const completedCount = chapters.filter(isChapterCompleted).length;
-      const nextChapter = chapters.find(ch => !isChapterCompleted(ch) && !skippedChapters.has(ch.id));
 
-      if (!nextChapter) {
+      let nextEntry = null;
+      for (let i = 0; i < chapters.length; i++) {
+        const ch = chapters[i];
+        const key = getChapterKey(moduleIndex, i, ch);
+        if (!isChapterCompleted(ch) && !skippedChapters.has(key)) {
+          nextEntry = { ch, chapterIndex: i, key };
+          break;
+        }
+      }
+
+      if (!nextEntry) {
         break;
       }
 
-      const chapterId = nextChapter.id;
+      const { ch: nextChapter, chapterIndex, key: chapterKey } = nextEntry;
       const chapterTitle = getChapterTitle(nextChapter);
       const shortLabel = getShortChapterLabel(chapterTitle);
-      const attempts = (attemptsByChapter.get(chapterId) || 0) + 1;
-      attemptsByChapter.set(chapterId, attempts);
+      const attempts = (attemptsByChapter.get(chapterKey) || 0) + 1;
+      attemptsByChapter.set(chapterKey, attempts);
 
-      const statusMsg = `Walking ${shortLabel} (${completedCount + 1}/${totalCount})...`;
+      const statusMsg = `${shortLabel}: Connecting (${completedCount + 1}/${totalCount})...`;
       updateWalkerStorage(true, statusMsg);
-      showWalkerToast('Auto-Complete Module', statusMsg);
 
-      // Navigate to the chapter if not already active (or on retry to ensure focus)
       if (!isChapterActive(nextChapter) || attempts > 1) {
+        lockedWorkerFrameId = null;
         nextChapter.click();
         if (!(await abortableSleep(900, runToken))) break;
       } else {
         if (!(await abortableSleep(250, runToken))) break;
       }
 
+      // Immediately skip cross-origin external LTI chapters without waiting for ping timeout
+      if (isExternalLtiIframe()) {
+        const ltiMsg = `${shortLabel}: External LTI skipped`;
+        updateWalkerStorage(true, ltiMsg);
+        skippedChapters.add(chapterKey);
+        if (!(await abortableSleep(350, runToken))) break;
+        continue;
+      }
+
+      const handshake = await handshakePageWorker(runToken);
+      if (shouldAbort(runToken) || handshake?.aborted) break;
+
+      if (handshake?.externalLti) {
+        updateWalkerStorage(true, `${shortLabel}: External LTI skipped`);
+        skippedChapters.add(chapterKey);
+        continue;
+      }
+
+      if (!handshake?.ok) {
+        if (attempts >= MAX_CHAPTER_ATTEMPTS) {
+          skippedChapters.add(chapterKey);
+        }
+        continue;
+      }
+
+      updateWalkerStorage(true, `Walking ${shortLabel} (${completedCount + 1}/${totalCount})...`);
+
       const walkId = `walk-${runToken}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       const walkRes = await requestIframeWalk(walkId, chapterTitle, runToken);
       if (shouldAbort(runToken) || walkRes?.aborted) break;
 
-      // Poll up to 4s for sidebar icon to sync to `img[alt="completed"]` via xAPI + GraphQL
+      // Wait for GraphQL `updateServiceProgress` serialization lock & sidebar `ico_completed.svg` sync
       const pollStart = Date.now();
       let nowCompleted = false;
       while (Date.now() - pollStart < CHAPTER_COMPLETE_POLL_MS) {
         if (shouldAbort(runToken)) break;
-        const liveChapterBtn = document.getElementById(chapterId);
+        const freshChapters = getChaptersInContainer(getChapterContainerForModule(getAllModuleButtons()[moduleIndex]));
+        const liveChapterBtn = freshChapters[chapterIndex];
         if (liveChapterBtn && isChapterCompleted(liveChapterBtn)) {
           nowCompleted = true;
           break;
         }
-        await sleep(250);
+        await sleep(220);
       }
 
       if (shouldAbort(runToken)) break;
 
       if (!nowCompleted && attempts >= MAX_CHAPTER_ATTEMPTS) {
-        skippedChapters.add(chapterId);
+        skippedChapters.add(chapterKey);
       }
 
-      if (!(await abortableSleep(350, runToken))) break;
+      if (!(await abortableSleep(300, runToken))) break;
     }
 
     if (!shouldAbort(runToken)) {
@@ -441,16 +601,37 @@ export async function startModuleWalker() {
       showWalkerToast('Auto-Complete Module', finalMsg);
     }
   } catch (err) {
-    console.error('NetAcad Pokoe Jos: Module Walker error', err);
+    console.error('[ModuleWalker] Error:', err);
     updateWalkerStorage(false, err?.message || 'Module Walker error');
     showWalkerToast('Module Walker Error', err?.message || 'Unexpected error.');
   } finally {
     if (runToken === activeRunToken) {
       isWalking = false;
-      // Ensure isWalkingModule is always false on exit (preserve final status message if non-aborted)
       if (abortRequested) {
         updateWalkerStorage(false, '');
       }
+    }
+  }
+}
+
+function handleIncomingWalkerEvent(req) {
+  const action = req?.action || req?.type;
+  if (action === 'START_MODULE_WALKER') {
+    startModuleWalker();
+  } else if (action === 'STOP_MODULE_WALKER') {
+    stopModuleWalker('Module Walker stopped.', false, false);
+  } else if (action === 'PONG_PAGE_WORKER') {
+    if (pendingPongResolver) {
+      pendingPongResolver(req);
+    }
+  } else if (action === 'WALKER_STAGE_UPDATE' && isWalking && req?.stageText) {
+    updateWalkerStorage(true, req.stageText);
+  } else if (action === 'PAGE_WALK_DONE') {
+    if (pendingWalkResolver && (!pendingWalkId || req.walkId === pendingWalkId)) {
+      const resolveFn = pendingWalkResolver;
+      pendingWalkResolver = null;
+      pendingWalkId = null;
+      resolveFn(req);
     }
   }
 }
@@ -461,34 +642,22 @@ export function initModuleWalkerShell() {
   initialized = true;
 
   // Emergency shortcut: Escape immediately cancels walker
+  // (Alt+H Stealth Mode is strictly decoupled and NEVER cancels Module Walker)
   window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && isWalking) {
       stopModuleWalker('Module Walker stopped (Escape).');
     }
   }, true);
 
-  // Activating Stealth Mode (Alt + H) immediately cancels walker silently
-  onStealthModeChange((enabled) => {
-    if (enabled && isWalking) {
-      stopModuleWalker('', true);
-    }
+  window.addEventListener('message', (event) => {
+    if (event.origin !== window.location.origin) return;
+    if (event.data?.source !== WALKER_MSG_SOURCE) return;
+    handleIncomingWalkerEvent(event.data);
   });
 
   if (browser?.runtime?.id) {
     browser.runtime.onMessage.addListener((req) => {
-      const action = req?.action || req?.type;
-      if (action === 'START_MODULE_WALKER') {
-        startModuleWalker();
-      } else if (action === 'STOP_MODULE_WALKER') {
-        stopModuleWalker('Module Walker stopped.', false, false);
-      } else if (action === 'PAGE_WALK_DONE') {
-        if (pendingWalkResolver && (!pendingWalkId || req.walkId === pendingWalkId)) {
-          const resolveFn = pendingWalkResolver;
-          pendingWalkResolver = null;
-          pendingWalkId = null;
-          resolveFn(req);
-        }
-      }
+      handleIncomingWalkerEvent(req);
     });
 
     browser.storage.onChanged.addListener((changes, areaName) => {

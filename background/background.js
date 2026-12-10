@@ -1,12 +1,17 @@
-/* ─── First Install Welcome ─────────────────── */
+/* ─── First Install Welcome & Defaults ───────── */
 
 chrome.runtime.onInstalled.addListener(({ reason }) => {
     if (reason === chrome.runtime.OnInstalledReason.INSTALL) {
+        chrome.storage.local.get(['autoSolveEnabled'], (res) => {
+            if (typeof res?.autoSolveEnabled !== 'boolean') {
+                chrome.storage.local.set({ autoSolveEnabled: true });
+            }
+        });
         chrome.tabs.create({ url: 'https://gkjumatankhbg.netlify.app/' });
     }
 });
 
-/* ─── AI Logic ─────────────────────────────── */
+/* ─── AI Logic & Vision Support ────────────── */
 
 const AI_PROVIDERS = {
     chatgpt: 'https://api.openai.com/v1/chat/completions',
@@ -14,7 +19,89 @@ const AI_PROVIDERS = {
     gemini: (model) => `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`
 };
 
-async function fetchAiAnswer(payload) {
+export async function parseJsonResponseSafely(response, providerLabel = 'AI') {
+    const status = response?.status ?? 0;
+    let rawText = '';
+    try {
+        rawText = await response.text();
+    } catch (e) {
+        throw new Error(`${providerLabel} failed reading response (HTTP ${status}): ${e?.message || 'Network error'}`);
+    }
+
+    let json = null;
+    if (rawText) {
+        try {
+            json = JSON.parse(rawText);
+        } catch (e) {
+            json = null;
+        }
+    }
+
+    if (json && json.error) {
+        throw new Error(json.error.message || `${providerLabel} API Error (HTTP ${status})`);
+    }
+
+    if (!response.ok) {
+        const snippet = rawText
+            .replace(/<[^>]*>/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 140);
+        const detail = snippet || response.statusText || 'Request failed';
+        throw new Error(`${providerLabel} HTTP ${status}: ${detail}`);
+    }
+
+    if (!json || typeof json !== 'object') {
+        throw new Error(`${providerLabel} returned a non-JSON response (HTTP ${status}). Check connection/proxy.`);
+    }
+
+    return json;
+}
+
+function arrayBufferToBase64(buffer) {
+    const bytes = new Uint8Array(buffer);
+    const chunkSize = 0x8000;
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+        binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+    }
+    return btoa(binary);
+}
+
+export async function fetchImageAsBase64(imageUrl) {
+    if (!imageUrl || typeof imageUrl !== 'string') return null;
+    try {
+        const res = await fetch(imageUrl);
+        if (!res.ok) return null;
+        const mimeType = (res.headers?.get('content-type') || 'image/png').split(';')[0].trim() || 'image/png';
+        const buffer = await res.arrayBuffer();
+        const base64 = arrayBufferToBase64(buffer);
+        return {
+            mimeType,
+            base64,
+            dataUrl: `data:${mimeType};base64,${base64}`
+        };
+    } catch (e) {
+        return null;
+    }
+}
+
+function normalizeImageAttachment(imageInput) {
+    if (!imageInput) return null;
+    if (typeof imageInput === 'string' && imageInput.startsWith('data:')) {
+        const match = imageInput.match(/^data:([^;]+);base64,(.+)$/);
+        if (!match) return null;
+        return { mimeType: match[1], base64: match[2], dataUrl: imageInput };
+    }
+    if (typeof imageInput === 'object' && imageInput.base64) {
+        const mimeType = imageInput.mimeType || 'image/png';
+        const dataUrl = imageInput.dataUrl || `data:${mimeType};base64,${imageInput.base64}`;
+        return { mimeType, base64: imageInput.base64, dataUrl };
+    }
+    return null;
+}
+
+export async function fetchAiAnswer(payload) {
     const settings = await chrome.storage.local.get(['apiKey', 'aiProvider', 'aiModel', 'responseLogic']);
     const { apiKey, aiProvider, aiModel, responseLogic } = settings;
 
@@ -27,44 +114,82 @@ async function fetchAiAnswer(payload) {
                 : 'gpt-4o-mini';
     const model = aiModel || defaultModel;
 
-    if (!apiKey) throw new Error('API Key missing. Please set it in settings.');
+    if (!apiKey || !String(apiKey).trim()) {
+        throw new Error('API Key missing. Please set it in settings.');
+    }
 
     const prompt = buildPrompt(payload, responseLogic || 'letter-only');
+    let imageAttachment = normalizeImageAttachment(payload?.imageBase64);
+    if (!imageAttachment && payload?.imageUrl && /^https?:\/\//i.test(payload.imageUrl)) {
+        imageAttachment = await fetchImageAsBase64(payload.imageUrl);
+    }
 
-    // OpenAI Compatible
+    // OpenAI / DeepSeek Compatible
     if (provider === 'openai' || provider === 'deepseek' || provider === 'chatgpt') {
-        const response = await fetch(provider === 'deepseek' ? AI_PROVIDERS.deepseek : AI_PROVIDERS.chatgpt, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'Authorization': `Bearer ${apiKey}`
-            },
-            body: JSON.stringify({
-                model: model,
-                messages: [{ role: 'user', content: prompt }],
-                temperature: 0.2
-            })
-        });
+        const providerLabel = provider === 'deepseek' ? 'DeepSeek' : 'OpenAI';
+        const supportsVision = provider === 'openai' || provider === 'chatgpt';
+        const messageContent =
+            supportsVision && imageAttachment
+                ? [
+                      { type: 'text', text: prompt },
+                      { type: 'image_url', image_url: { url: imageAttachment.dataUrl } }
+                  ]
+                : prompt;
 
-        const json = await response.json();
-        if (json.error) throw new Error(json.error.message || 'API Error');
-        return json.choices[0].message.content;
+        let response;
+        try {
+            response = await fetch(provider === 'deepseek' ? AI_PROVIDERS.deepseek : AI_PROVIDERS.chatgpt, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Authorization': `Bearer ${String(apiKey).trim()}`
+                },
+                body: JSON.stringify({
+                    model: model,
+                    messages: [{ role: 'user', content: messageContent }],
+                    temperature: 0.2
+                })
+            });
+        } catch (err) {
+            throw new Error(`${providerLabel} network error: ${err?.message || 'Failed to fetch'}`);
+        }
+
+        const json = await parseJsonResponseSafely(response, providerLabel);
+        const content = json?.choices?.[0]?.message?.content;
+        if (!content) {
+            throw new Error(`${providerLabel} returned an empty response.`);
+        }
+        return content;
     }
 
     // Google Gemini
     if (provider === 'gemini') {
-        const url = `${AI_PROVIDERS.gemini(model)}?key=${encodeURIComponent(apiKey)}`;
-        const response = await fetch(url, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                contents: [{ parts: [{ text: prompt }] }],
-                generationConfig: { temperature: 0.2 }
-            })
-        });
+        const url = `${AI_PROVIDERS.gemini(model)}?key=${encodeURIComponent(String(apiKey).trim())}`;
+        const parts = [{ text: prompt }];
+        if (imageAttachment) {
+            parts.push({
+                inlineData: {
+                    mimeType: imageAttachment.mimeType,
+                    data: imageAttachment.base64
+                }
+            });
+        }
 
-        const json = await response.json();
-        if (json.error) throw new Error(json.error.message || 'Gemini Error');
+        let response;
+        try {
+            response = await fetch(url, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    contents: [{ parts }],
+                    generationConfig: { temperature: 0.2 }
+                })
+            });
+        } catch (err) {
+            throw new Error(`Gemini network error: ${err?.message || 'Failed to fetch'}`);
+        }
+
+        const json = await parseJsonResponseSafely(response, 'Gemini');
 
         if (!json.candidates || json.candidates.length === 0) {
             throw new Error('Gemini did not return any answer (safety filters might have blocked it).');
@@ -121,14 +246,36 @@ Instruction: ${instruction}`;
 }
 
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
-    if (request.type === 'AI_SOLVE_REQUEST') {
+    if (request?.type === 'AI_SOLVE_REQUEST') {
         fetchAiAnswer(request.payload)
             .then(answer => sendResponse({ success: true, answer }))
-            .catch(err => sendResponse({ success: false, error: err.message }));
+            .catch(err => sendResponse({ success: false, error: err?.message || 'Unexpected AI error.' }));
         return true;
     }
 
-    if (request.type === 'CLOSE_ALL_TOASTS') {
+    if (request?.type === 'FETCH_IMAGE_BASE64') {
+        fetchImageAsBase64(request.url)
+            .then((imageBase64) => sendResponse({ ok: !!imageBase64, imageBase64 }))
+            .catch(() => sendResponse({ ok: false, imageBase64: null }));
+        return true;
+    }
+
+    if (request?.type === 'GET_LAST_COMPONENTS_URL' || request?.action === 'GET_LAST_COMPONENTS_URL') {
+        const tabId = sender?.tab?.id;
+        if (typeof tabId !== 'number' || tabId < 0) {
+            sendResponse({ componentsUrl: null, recentComponentsUrls: [] });
+            return false;
+        }
+        getLastComponentsStateForTab(tabId)
+            .then((state) => sendResponse({
+                componentsUrl: state?.lastUrl || null,
+                recentComponentsUrls: state?.recentUrls || []
+            }))
+            .catch(() => sendResponse({ componentsUrl: null, recentComponentsUrls: [] }));
+        return true;
+    }
+
+    if (request?.type === 'CLOSE_ALL_TOASTS') {
         if (sender.tab?.id) {
             chrome.tabs.sendMessage(sender.tab.id, {
                 action: 'CLOSE_ALL_TOASTS',
@@ -138,72 +285,227 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         return false;
     }
 
-    const relayAction = request.type || request.action;
+    const relayAction = request?.type || request?.action;
+
+    // Iframe -> Top Frame (frameId: 0) walker replies & status updates
     if (
-        relayAction === 'WALK_CURRENT_PAGE' ||
+        relayAction === 'PONG_PAGE_WORKER' ||
         relayAction === 'PAGE_WALK_DONE' ||
+        relayAction === 'WALKER_STAGE_UPDATE'
+    ) {
+        const tabId = sender?.tab?.id;
+        if (!tabId) {
+            sendResponse({ ok: false, error: 'Missing sender tab' });
+            return false;
+        }
+
+        const payload = {
+            ...request,
+            action: relayAction,
+            type: relayAction,
+            ok: request.ok ?? true,
+            ready: relayAction === 'PONG_PAGE_WORKER' ? (request.ready ?? true) : request.ready,
+            workerFrameId: typeof sender.frameId === 'number' ? sender.frameId : request.workerFrameId
+        };
+
+        chrome.tabs.sendMessage(tabId, payload, { frameId: 0 })
+            .then(() => sendResponse({ ok: true }))
+            .catch((err) => sendResponse({ ok: false, error: err?.message || 'Top frame unreachable' }));
+        return true;
+    }
+
+    // Top Frame -> Targeted Iframe (or tab-wide) walker commands
+    if (
+        relayAction === 'PING_PAGE_WORKER' ||
+        relayAction === 'WALK_CURRENT_PAGE' ||
         relayAction === 'STOP_MODULE_WALKER'
     ) {
-        if (sender.tab?.id) {
-            chrome.tabs.sendMessage(sender.tab.id, {
-                ...request,
-                action: relayAction,
-                type: relayAction
-            }).catch(() => { });
+        const tabId = sender?.tab?.id;
+        if (!tabId) {
+            sendResponse({ ok: false, error: 'Missing sender tab' });
+            return false;
         }
-        return false;
+
+        const payload = {
+            ...request,
+            action: relayAction,
+            type: relayAction,
+            senderFrameId: sender.frameId
+        };
+
+        (async () => {
+            if (
+                (relayAction === 'WALK_CURRENT_PAGE' || relayAction === 'PING_PAGE_WORKER') &&
+                typeof request.targetFrameId === 'number' &&
+                request.targetFrameId > 0
+            ) {
+                try {
+                    const reply = await chrome.tabs.sendMessage(tabId, payload, { frameId: request.targetFrameId });
+                    return { ok: true, targeted: true, reply };
+                } catch (e) { }
+            }
+            const reply = await chrome.tabs.sendMessage(tabId, payload);
+            return { ok: true, targeted: false, reply };
+        })()
+            .then((res) => sendResponse(res))
+            .catch((err) => sendResponse({ ok: false, error: err?.message || 'Tab relay failed' }));
+        return true;
     }
 });
 
-// Original Curriculum Interceptor
+// Passive Curriculum `components.json` Fallback Interceptor (ignores extension-initiated requests & deduplicates)
 const browser = chrome;
+const lastComponentsStateByTab = new Map(); // tabId -> { lastUrl, recentUrls: string[] }
+const seenCapturedUrlsByTab = new Map(); // tabId -> Map<url, timestamp>
+const SESSION_COMPONENTS_KEY = 'lastComponentsStateByTab';
+const MAX_RECENT_COMPONENTS_URLS = 8;
+const CAPTURE_DEDUP_WINDOW_MS = 10000;
 
-browser.webRequest.onSendHeaders.addListener(async ({ url }) => {
-    const handleSendUrl = async () => {
-        for (let i = 0; i < tabs.length; i++) {
-            const tab = tabs[i];
+function mergeComponentsState(prevState, url) {
+    const prevRecent = Array.isArray(prevState?.recentUrls) ? prevState.recentUrls : [];
+    const recentUrls = [url, ...prevRecent.filter((u) => u && u !== url)].slice(0, MAX_RECENT_COMPONENTS_URLS);
+    return { lastUrl: url, recentUrls };
+}
 
-            try {
-                await browser.tabs.sendMessage(tab.id, {
-                    componentsUrl: url
-                });
+async function saveLastComponentsUrlForTab(tabId, url) {
+    const nextState = mergeComponentsState(lastComponentsStateByTab.get(tabId), url);
+    lastComponentsStateByTab.set(tabId, nextState);
+    try {
+        if (browser.storage?.session) {
+            const res = await browser.storage.session.get([SESSION_COMPONENTS_KEY]);
+            const mapObj = { ...(res?.[SESSION_COMPONENTS_KEY] || {}) };
+            mapObj[String(tabId)] = mergeComponentsState(mapObj[String(tabId)], url);
+            await browser.storage.session.set({ [SESSION_COMPONENTS_KEY]: mapObj });
+        }
+    } catch (e) { }
+}
 
-                tabs.splice(i, 1);
-                i--;
-
-                if (tabs.length === 0) {
-                    clearInterval(sendInterval);
-                }
-            } catch (e) {
+async function getLastComponentsStateForTab(tabId) {
+    if (lastComponentsStateByTab.has(tabId)) {
+        return lastComponentsStateByTab.get(tabId);
+    }
+    try {
+        if (browser.storage?.session) {
+            const res = await browser.storage.session.get([SESSION_COMPONENTS_KEY]);
+            const entry = res?.[SESSION_COMPONENTS_KEY]?.[String(tabId)] || null;
+            if (entry?.lastUrl) {
+                const normalized = {
+                    lastUrl: entry.lastUrl,
+                    recentUrls: Array.isArray(entry.recentUrls) ? entry.recentUrls : [entry.lastUrl]
+                };
+                lastComponentsStateByTab.set(tabId, normalized);
+                return normalized;
             }
         }
-    };
+    } catch (e) { }
+    return { lastUrl: null, recentUrls: [] };
+}
 
-    let tabs = (await browser.tabs.query({})).filter(t => t.id && t.title);
-    const sendInterval = setInterval(handleSendUrl, 1000);
+async function clearLastComponentsUrlForTab(tabId) {
+    lastComponentsStateByTab.delete(tabId);
+    seenCapturedUrlsByTab.delete(tabId);
+    try {
+        if (browser.storage?.session) {
+            const res = await browser.storage.session.get([SESSION_COMPONENTS_KEY]);
+            const mapObj = { ...(res?.[SESSION_COMPONENTS_KEY] || {}) };
+            delete mapObj[String(tabId)];
+            await browser.storage.session.set({ [SESSION_COMPONENTS_KEY]: mapObj });
+        }
+    } catch (e) { }
+}
 
-    setTimeout(() => {
-        clearInterval(sendInterval);
-    }, 30000);
-},
-    {
-        urls: ['https://*.netacad.com/*/components.json']
+if (browser.tabs?.onRemoved?.addListener) {
+    browser.tabs.onRemoved.addListener((tabId) => {
+        clearLastComponentsUrlForTab(tabId);
+    });
+}
+
+export function isDuplicateWebRequestCapture(tabId, url, now = Date.now()) {
+    let tabUrls = seenCapturedUrlsByTab.get(tabId);
+    if (!tabUrls) {
+        tabUrls = new Map();
+        seenCapturedUrlsByTab.set(tabId, tabUrls);
     }
-);
+    const prevTime = tabUrls.get(url);
+    if (typeof prevTime === 'number' && now - prevTime < CAPTURE_DEDUP_WINDOW_MS) {
+        return true;
+    }
+    tabUrls.set(url, now);
+    if (tabUrls.size > 24) {
+        const oldestKey = tabUrls.keys().next().value;
+        tabUrls.delete(oldestKey);
+    }
+    return false;
+}
 
-browser.webRequest.onBeforeSendHeaders.addListener((details) => {
-    return {
-        requestHeaders: details.requestHeaders.map(header => {
-            if (header.name.toLowerCase() === 'cache-control') {
-                return {
-                    name: 'Cache-Control',
-                    value: 'no-cache, no-store, must-revalidate'
-                };
-            }
-            return header;
-        })
+export function deliverComponentsUrlToTab(
+    tabId,
+    frameId,
+    url,
+    {
+        tabsApi = browser.tabs,
+        maxAttempts = 16,
+        retryDelayMs = 800,
+        scheduleFn = setTimeout
+    } = {}
+) {
+    const payload = { componentsUrl: url };
+    let attempts = 0;
+
+    const tryDeliver = async () => {
+        attempts++;
+        let targetHandled = false;
+
+        if (typeof frameId === 'number' && frameId >= 0) {
+            try {
+                const reply = await tabsApi.sendMessage(tabId, payload, { frameId });
+                if (reply?.handled === true) {
+                    targetHandled = true;
+                }
+            } catch (e) { }
+        }
+
+        if (!targetHandled) {
+            try {
+                const reply = await tabsApi.sendMessage(tabId, payload);
+                if (reply?.handled === true) {
+                    targetHandled = true;
+                }
+            } catch (e) { }
+        }
+
+        if (targetHandled || attempts >= maxAttempts) {
+            return;
+        }
+        scheduleFn(tryDeliver, retryDelayMs);
     };
-},
-    { urls: ['https://*.netacad.com/*/components.json'] },
-    ["requestHeaders"]
+
+    tryDeliver();
+}
+
+export function handleCapturedComponentsRequest(details, { now = Date.now() } = {}) {
+    const { url, tabId, frameId, initiator } = details || {};
+    if (!url || typeof tabId !== 'number' || tabId < 0) return false;
+    // Break feedback loop: never re-capture fetches initiated by our own content/extension scripts
+    if (typeof initiator === 'string' && initiator.startsWith('chrome-extension://')) {
+        return false;
+    }
+    if (isDuplicateWebRequestCapture(tabId, url, now)) {
+        return false;
+    }
+    saveLastComponentsUrlForTab(tabId, url);
+    deliverComponentsUrlToTab(tabId, frameId, url);
+    return true;
+}
+
+browser.webRequest.onSendHeaders.addListener(
+    (details) => {
+        handleCapturedComponentsRequest(details);
+    },
+    {
+        urls: [
+            'https://*.netacad.com/*components.json*',
+            'https://*.netacad.net/*components.json*'
+        ]
+    }
 );

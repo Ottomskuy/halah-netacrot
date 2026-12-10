@@ -84,8 +84,13 @@ document.addEventListener('DOMContentLoaded', () => {
             if (btnSolveAllIcon) btnSolveAllIcon.innerHTML = ICON_SOLVE_ALL;
             if (btnSolveAllLabel) btnSolveAllLabel.textContent = 'Solve All';
             if (solveAllProgressEl) {
-                solveAllProgressEl.textContent = '';
-                solveAllProgressEl.classList.remove('visible');
+                if (statusText) {
+                    solveAllProgressEl.textContent = statusText;
+                    solveAllProgressEl.classList.add('visible');
+                } else {
+                    solveAllProgressEl.textContent = '';
+                    solveAllProgressEl.classList.remove('visible');
+                }
             }
         }
         syncActionButtonsDisabled();
@@ -130,7 +135,7 @@ document.addEventListener('DOMContentLoaded', () => {
     chrome.storage.local.get(
         ['autoSolveEnabled', 'aiModeEnabled', 'stealthMode', 'isSolvingAll', 'solveAllStatus', 'isWalkingModule', 'walkerStatus', 'apiKey', 'aiProvider', 'aiModel', 'responseLogic'],
         (result) => {
-            if (autoSolveToggle) autoSolveToggle.checked = result.autoSolveEnabled ?? false;
+            if (autoSolveToggle) autoSolveToggle.checked = result.autoSolveEnabled ?? true;
             if (aiToggle) aiToggle.checked = result.aiModeEnabled ?? false;
             updateStealthIndicator(!!result.stealthMode);
             updateSolveAllUi(!!result.isSolvingAll, result.solveAllStatus || '');
@@ -139,8 +144,15 @@ document.addEventListener('DOMContentLoaded', () => {
             // Settings Modal fields
             if (apiKeyInput) apiKeyInput.value = result.apiKey || '';
             if (providerSelect) {
-                providerSelect.value = result.aiProvider || 'openai';
-                updateModelList(providerSelect.value, result.aiModel);
+                const provider = result.aiProvider || 'openai';
+                providerSelect.value = provider;
+                const fallbackModel =
+                    provider === 'deepseek'
+                        ? 'deepseek-chat'
+                        : provider === 'gemini'
+                            ? 'gemini-2.5-flash'
+                            : 'gpt-4o-mini';
+                updateModelList(provider, result.aiModel || fallbackModel);
             }
             if (responseLogicSelect) {
                 responseLogicSelect.value = result.responseLogic || 'letter-only';
@@ -264,12 +276,6 @@ document.addEventListener('DOMContentLoaded', () => {
             return;
         }
 
-        chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-            if (tabs[0]?.id) {
-                chrome.tabs.sendMessage(tabs[0].id, { action: 'SOLVE_ALL_QUESTIONS' }).catch(() => { });
-            }
-        });
-
         btnSolveAll.classList.add('solving');
         if (btnSolveAllLabel) btnSolveAllLabel.textContent = 'Starting...';
 
@@ -277,9 +283,21 @@ document.addEventListener('DOMContentLoaded', () => {
         if (solveAllStartFallbackTimer) clearTimeout(solveAllStartFallbackTimer);
         solveAllStartFallbackTimer = setTimeout(() => {
             if (!isSolvingAllActive) {
-                updateSolveAllUi(false, '');
+                chrome.storage.local.get(['solveAllStatus'], (res) => {
+                    updateSolveAllUi(false, res?.solveAllStatus || '');
+                });
             }
         }, 1200);
+
+        chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+            if (!tabs[0]?.id) {
+                updateSolveAllUi(false, 'Open a NetAcad tab first.');
+                return;
+            }
+            chrome.tabs.sendMessage(tabs[0].id, { action: 'SOLVE_ALL_QUESTIONS' }).catch(() => {
+                updateSolveAllUi(false, 'Refresh the NetAcad page (F5) first.');
+            });
+        });
     });
 
     // ── Auto-Complete Module / Stop Walker Action ──

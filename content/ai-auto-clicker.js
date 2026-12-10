@@ -216,36 +216,172 @@ function triggerOptionClick(inputEl, clickTarget, containerEl) {
 }
 
 /**
- * Parses single uppercase answer letters (A–Z) from an AI `letter-only` response
- * and clicks the corresponding option elements in the page.
- *
- * Returns a Promise<boolean> that resolves AFTER all target clicks have been dispatched
- * and the DOM has briefly settled (safe to await before clicking Submit).
- *
- * Supports single choice ("A") and multiple choice ("A, C" or "A\nC").
- * Safely skips matching responses (e.g. "A => B") so category/possibility letters aren't misclicked.
+ * Parses matching pairs such as "A => B" or "A -> B" from AI `letter-only` output.
+ * Returns array of `{ leftIndex, rightIndex }`.
  */
-export async function autoClickAiAnswer(aiResponseText, optionElements) {
+export function parseMatchingPairs(aiResponseText) {
+  if (!aiResponseText || typeof aiResponseText !== 'string') return [];
+  const pairs = [];
+  const seenLeft = new Set();
+  const regex = /\b([A-Z])\s*(?:=>|->)\s*([A-Z])\b/g;
+  let m;
+  while ((m = regex.exec(aiResponseText)) !== null) {
+    const leftIndex = m[1].charCodeAt(0) - 65;
+    const rightIndex = m[2].charCodeAt(0) - 65;
+    if (leftIndex >= 0 && rightIndex >= 0 && !seenLeft.has(leftIndex)) {
+      seenLeft.add(leftIndex);
+      pairs.push({ leftIndex, rightIndex });
+    }
+  }
+  return pairs;
+}
+
+/**
+ * Parses standalone uppercase answer letters (A–Z) from AI `letter-only` output,
+ * guarding against capturing pronoun "I" inside verbose prose.
+ */
+export function parseAnswerLetters(aiResponseText, maxOptions = 26) {
+  if (!aiResponseText || typeof aiResponseText !== 'string') return [];
+  if (/(=>|->)/.test(aiResponseText)) return [];
+
+  const matches = [];
+  const lines = aiResponseText.split(/[\r\n,;]+/);
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+
+    // Exact standalone or list-prefixed letter (e.g. "A", "(A)", "A.", "A)")
+    const prefixMatch = line.match(/^\(?([A-Z])\)?(?:[.):]|$)/);
+    if (prefixMatch) {
+      matches.push(prefixMatch[1]);
+      continue;
+    }
+
+    // Fallback: standalone uppercase tokens inside short response lines
+    if (line.length <= 24) {
+      const tokens = line.match(/\b([A-Z])\b/g);
+      if (tokens) {
+        for (const t of tokens) matches.push(t);
+      }
+    }
+  }
+
+  return [...new Set(matches)]
+    .map(letter => letter.charCodeAt(0) - 65)
+    .filter(idx => idx >= 0 && idx < maxOptions);
+}
+
+/**
+ * Auto-clicks matching pairs (`A => B`) across Adapt matching/dropdown widgets
+ * (`matching-view`, `matching-dropdown-view`, `object-matching-view`, `table-dropdown-view`, etc.)
+ * in Light DOM and Shadow DOM.
+ */
+export async function autoClickMatchingPairs(pairs, contextEl) {
+  if (!Array.isArray(pairs) || pairs.length === 0 || !contextEl) return false;
+
+  let clickedCount = 0;
+
+  // 1. Dropdown-based matching: matching-dropdown-view / fillblanks__item / tbody tr
+  const dropdownRows = deepHtmlSearch(
+    contextEl,
+    'matching-dropdown-view, .fillblanks__item, tbody tr',
+    false,
+    Infinity
+  );
+
+  if (Array.isArray(dropdownRows) && dropdownRows.length > 0) {
+    for (const { leftIndex, rightIndex } of pairs) {
+      const row = dropdownRows[leftIndex];
+      if (!row) continue;
+
+      const toggleBtn = deepHtmlSearch(row, '.dropdown__btn, button[aria-haspopup], button.dropdown-toggle');
+      if (toggleBtn && typeof toggleBtn.click === 'function') {
+        toggleBtn.click();
+        await new Promise(resolve => setTimeout(resolve, 60));
+      }
+
+      let targetOpt = deepHtmlSearch(row, `#dropdown__item-index-${rightIndex}`);
+      if (!targetOpt) {
+        const allOpts = deepHtmlSearch(
+          row,
+          '[role="option"], .dropdown__item, .dropdown__item-inner',
+          false,
+          Infinity
+        );
+        if (Array.isArray(allOpts) && allOpts[rightIndex]) {
+          targetOpt = allOpts[rightIndex];
+        }
+      }
+
+      if (targetOpt) {
+        if (typeof targetOpt.click === 'function') targetOpt.click();
+        else targetOpt.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, composed: true }));
+        clickedCount++;
+        await new Promise(resolve => setTimeout(resolve, 70));
+      }
+    }
+    if (clickedCount > 0) return true;
+  }
+
+  // 2. Object-matching / association drag-or-click slots
+  const categoryItems = deepHtmlSearch(
+    contextEl,
+    '.objectMatching-category-item, .association__category-item, [data-category-index]',
+    false,
+    Infinity
+  );
+  const optionItems = deepHtmlSearch(
+    contextEl,
+    '.objectMatching-option-item, .association__option-item, [data-option-index]',
+    false,
+    Infinity
+  );
+
+  if (Array.isArray(categoryItems) && categoryItems.length > 0 && Array.isArray(optionItems) && optionItems.length > 0) {
+    for (const { leftIndex, rightIndex } of pairs) {
+      const catEl = categoryItems[leftIndex];
+      const optEl = optionItems[rightIndex];
+      if (!catEl || !optEl) continue;
+
+      const catBtn = deepHtmlSearch(catEl, 'button, [role="button"], .category-item-btn') || catEl;
+      const optBtn = deepHtmlSearch(optEl, 'button, [role="button"], .option-item-btn') || optEl;
+
+      optBtn.click?.();
+      await new Promise(resolve => setTimeout(resolve, 60));
+      catBtn.click?.();
+      clickedCount++;
+      await new Promise(resolve => setTimeout(resolve, 70));
+    }
+    return clickedCount > 0;
+  }
+
+  return false;
+}
+
+/**
+ * Parses AI `letter-only` responses (both MCQ letters and `A => B` matching pairs)
+ * and clicks the corresponding options / dropdowns / matching pairs.
+ */
+export async function autoClickAiAnswer(aiResponseText, optionElements, contextContainer = null) {
   if (!aiResponseText || typeof aiResponseText !== 'string') return false;
+
+  // Handle matching & dropdown pairs (`A => B` / `A -> B`)
+  if (/(=>|->)/.test(aiResponseText)) {
+    const pairs = parseMatchingPairs(aiResponseText);
+    if (pairs.length > 0 && contextContainer) {
+      return await autoClickMatchingPairs(pairs, contextContainer);
+    }
+    return false;
+  }
+
   if (!Array.isArray(optionElements) || optionElements.length === 0) return false;
 
-  // Skip matching pair syntax (e.g. "A => B" or "A -> B")
-  if (/(=>|->)/.test(aiResponseText)) return false;
-
-  const matches = aiResponseText.match(/\b[A-Z]\b/g);
-  if (!matches || matches.length === 0) return false;
-
-  const uniqueLetters = [...new Set(matches)];
-  const targetIndices = uniqueLetters
-    .map(letter => letter.charCodeAt(0) - 65)
-    .filter(idx => idx >= 0 && idx < optionElements.length);
-
+  const targetIndices = parseAnswerLetters(aiResponseText, optionElements.length);
   if (targetIndices.length === 0) return false;
 
   let clickedAny = false;
   for (let order = 0; order < targetIndices.length; order++) {
     if (order > 0) {
-      // Small stagger between multiple-choice clicks so Adapt / Angular processes each cleanly
       await new Promise(resolve => setTimeout(resolve, 60));
     }
 
@@ -256,7 +392,6 @@ export async function autoClickAiAnswer(aiResponseText, optionElements) {
     }
   }
 
-  // Brief settle so reactive UI (e.g. enabling Submit button) catches up
   if (clickedAny) {
     await new Promise(resolve => setTimeout(resolve, 60));
   }

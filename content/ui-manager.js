@@ -1,7 +1,7 @@
 import { deepHtmlSearch } from "./domHelper.js";
 import { autoClickAiAnswer } from "./ai-auto-clicker.js";
 import { applyStealthToElement } from "./stealth-manager.js";
-import { runAutoSolveAdvanceLoop, initSolveAllGlobalGuards } from "./solve-all-engine.js";
+import { runAutoSolveAdvanceLoop, initSolveAllGlobalGuards, isOwnedByAnotherLoadedFrame } from "./solve-all-engine.js";
 
 const browser = chrome;
 
@@ -23,8 +23,8 @@ const getNativeOptionElements = (question) => {
   return Array.isArray(optionEls) ? optionEls : [];
 };
 
-const handleSolveAllNative = () => {
-  runAutoSolveAdvanceLoop({
+export const handleSolveAllNative = () => {
+  return runAutoSolveAdvanceLoop({
     buttonSelector: '[id^="meowcad-actions-"] button[data-meowcad-role="solve"]',
     isAiModeResolver: async () => {
       try {
@@ -41,9 +41,9 @@ const handleSolveAllNative = () => {
 export const initUiManager = () => {
   initSolveAllGlobalGuards();
 
-  // Load initial state
+  // Load initial state (fresh install defaults autoSolveEnabled to true)
   browser.storage.local.get(['autoSolveEnabled', 'aiModeEnabled'], (result) => {
-    inPageButtonsEnabled = result.autoSolveEnabled ?? false;
+    inPageButtonsEnabled = result.autoSolveEnabled ?? true;
     aiModeEnabled = result.aiModeEnabled ?? false;
     if (inPageButtonsEnabled) applyButtonState();
   });
@@ -64,8 +64,43 @@ export const initUiManager = () => {
 };
 
 export const updateQuestions = (questions) => {
-  currentQuestions = questions;
+  const incoming = Array.isArray(questions) ? questions : [];
+  currentQuestions = incoming.filter((q) => !q?.questionDiv || q.questionDiv.isConnected !== false);
   if (inPageButtonsEnabled) applyButtonState();
+};
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('hashchange', () => {
+    currentQuestions = currentQuestions.filter((q) => !q?.questionDiv || q.questionDiv.isConnected !== false);
+  });
+}
+
+const removeStaleVisualActionsForNative = () => {
+  const nativeBars = deepHtmlSearch(document, '[id^="meowcad-actions-"]', false, Infinity);
+  const hasNativeInThisFrame =
+    Array.isArray(nativeBars) &&
+    nativeBars.some((el) => el && el.isConnected && !isOwnedByAnotherLoadedFrame(el));
+  if (!hasNativeInThisFrame) return;
+
+  const staleVisualBars = deepHtmlSearch(document, '.visual-extractor-actions', false, Infinity);
+  if (Array.isArray(staleVisualBars)) {
+    for (const bar of staleVisualBars) {
+      if (!bar || isOwnedByAnotherLoadedFrame(bar)) continue;
+      let cur = bar;
+      while (cur) {
+        if (typeof cur.closest === 'function') {
+          const blk = cur.closest('block-view, [sgpulse-type="block"]');
+          if (blk) {
+            blk.removeAttribute?.('data-meowcad-injected');
+            break;
+          }
+        }
+        const root = cur.getRootNode?.();
+        cur = root?.host || null;
+      }
+      bar.remove();
+    }
+  }
 };
 
 export const applyButtonState = () => {
@@ -73,6 +108,9 @@ export const applyButtonState = () => {
     if (!question.items) return; // Skip injecting buttons for internal sub-questions!
     injectButtonsToQuestion(question);
   });
+  if (inPageButtonsEnabled) {
+    removeStaleVisualActionsForNative();
+  }
 };
 
 const injectButtonsToQuestion = (question) => {
@@ -167,26 +205,43 @@ const injectButtonsToQuestion = (question) => {
       }
 
       const response = await new Promise((resolve) => {
-        browser.runtime.sendMessage(
-          {
-            type: 'AI_SOLVE_REQUEST',
-            payload: { question: questionText, options: options }
-          },
-          (res) => resolve(res)
-        );
+        try {
+          browser.runtime.sendMessage(
+            {
+              type: 'AI_SOLVE_REQUEST',
+              payload: { question: questionText, options: options }
+            },
+            (res) => {
+              const lastErr = browser.runtime?.lastError;
+              if (lastErr) {
+                resolve({
+                  success: false,
+                  error: `Extension connection error: ${lastErr.message || 'Service worker disconnected. Refresh page (F5).'}`
+                });
+                return;
+              }
+              resolve(res || { success: false, error: 'No response from background service worker.' });
+            }
+          );
+        } catch (err) {
+          resolve({ success: false, error: err?.message || 'Extension context error.' });
+        }
       });
 
       if (response?.success) {
         window.meowToaster?.show('AI Analysis', response.answer);
 
-        let clicked = false;
-        if (!isMatching && question.questionType !== 'dropdownSelect' && optionElements.length > 0) {
-          const settings = await browser.storage.local.get(['responseLogic']);
-          const logic = settings?.responseLogic || 'letter-only';
-          if (logic === 'letter-only') {
-            clicked = await autoClickAiAnswer(response.answer, optionElements);
-          }
+        const settings = await browser.storage.local.get(['responseLogic']);
+        const logic = settings?.responseLogic || 'letter-only';
+        if (logic !== 'letter-only') {
+          return { ok: true, mode: 'ai', clicked: false, nonLetterOnly: true, responseLogic: logic };
         }
+
+        const clicked = await autoClickAiAnswer(
+          response.answer,
+          optionElements,
+          question.questionDiv || question.questionElement
+        );
         return { ok: true, mode: 'ai', clicked };
       }
 
@@ -195,19 +250,28 @@ const injectButtonsToQuestion = (question) => {
       return { ok: false, mode: 'ai', error: errorMsg };
     }
 
-    // Native Solver: Now uses custom event to bypass disabled manual clicks
-    // If it's a container with sub-questions (e.g. dropdownSelect), trigger solve on all sub-elements
+    // Native Solver: Now uses custom event / async handler to bypass disabled manual clicks
+    // If it's a container with sub-questions (e.g. dropdownSelect), trigger solve sequentially across all sub-elements
     let dispatchedSubQuestions = false;
-    currentQuestions.forEach(q => {
-        if (q.parentId === question.id && !q.items) {
-             q.questionElement?.dispatchEvent(new CustomEvent('meowcad-solve', { bubbles: true }));
-             dispatchedSubQuestions = true;
-        }
-    });
+    const subQuestions = currentQuestions.filter(q => q.parentId === question.id && !q.items);
+    for (let idx = 0; idx < subQuestions.length; idx++) {
+      const q = subQuestions[idx];
+      if (typeof q.__meowcadSelectAsync === 'function') {
+        await q.__meowcadSelectAsync();
+        dispatchedSubQuestions = true;
+      } else if (q.questionElement) {
+        q.questionElement.dispatchEvent(new CustomEvent('meowcad-solve', { bubbles: true, composed: true }));
+        dispatchedSubQuestions = true;
+      }
+      if (dispatchedSubQuestions && idx < subQuestions.length - 1) {
+        await new Promise(resolve => setTimeout(resolve, 65));
+      }
+    }
     
     // Fallback or main trigger
     if (!dispatchedSubQuestions) {
-        question.questionElement?.dispatchEvent(new CustomEvent('meowcad-solve', { bubbles: true }));
+        const eventTarget = question.questionElement || question.questionDiv;
+        eventTarget?.dispatchEvent(new CustomEvent('meowcad-solve', { bubbles: true, composed: true }));
     }
     solveBtn.innerHTML = 'Solved! ✓';
     solveBtn.style.background = '#10b981';
@@ -292,10 +356,21 @@ const injectButtonsToQuestion = (question) => {
   // Respect active Stealth Mode immediately on dynamic injection
   applyStealthToElement(actionsDiv);
 
-  if (question.questionElement) {
+  if (question.questionElement && question.questionElement !== question.questionDiv) {
     question.questionElement.after(actionsDiv);
   } else {
-    question.questionDiv.prepend(actionsDiv);
+    const innerAnchor =
+      deepHtmlSearch(
+        question.questionDiv,
+        '.mcq__body, .matching__body, .component__body, .component__header-container'
+      ) || null;
+    if (innerAnchor && typeof innerAnchor.after === 'function') {
+      innerAnchor.after(actionsDiv);
+    } else if (question.questionDiv?.shadowRoot) {
+      question.questionDiv.shadowRoot.prepend(actionsDiv);
+    } else {
+      question.questionDiv?.prepend(actionsDiv);
+    }
   }
 };
 

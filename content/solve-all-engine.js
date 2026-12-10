@@ -1,14 +1,17 @@
 import { deepHtmlSearch, getRoot } from "./domHelper.js";
-import { isStealthModeActive, onStealthModeChange } from "./stealth-manager.js";
+import { isStealthModeActive } from "./stealth-manager.js";
 
 const browser = chrome;
 
 const FORBIDDEN_TEXT_REGEX =
-  /\b(reset|retry|try\s*again|show\s*(correct\s*|model\s*)?answer|hide\s*answer|skip(\s*all)?(\s*question)?|start|back|prev(ious)?|cancel|end\s*(assessment|exam|quiz|test|attempt)|finish(\s*(assessment|exam|quiz|test|attempt))?|submit\s*(all|final|exam|assessment|quiz|test)(\s*and\s*finish)?|complete\s*(assessment|exam)|turn\s*in|review|toggle\s*outline|theme|fullscreen|search|accessibility|announcement)\b/i;
+  /\b(reset|retry|try\s*again|show\s*(correct\s*|model\s*)?answer|hide\s*answer|skip(\s*all)?(\s*question)?|start|back|prev(ious)?|cancel|end\s*(assessment|exam|quiz|test|attempt)|finish(\s*(assessment|exam|quiz|test|attempt))?|submit\s*(all|final|exam|assessment|quiz|test)(\s*and\s*finish)?|complete\s*(assessment|exam)|turn\s*in|review|toggle\s*outline|theme|fullscreen|search|accessibility|announcement|atur\s*ulang|ulangi|coba\s*lagi|tampilkan\s*jawaban(\s*benar)?|sembunyikan\s*jawaban|lewati(\s*semua)?(\s*pertanyaan)?|mulai|kembali|sebelumnya|batal|akhiri(\s*(ujian|kuis|penilaian|tes))?|selesai(\s*(ujian|kuis|penilaian|tes))?|selesaikan(\s*(ujian|kuis|penilaian|tes))?|kumpulkan(\s*(semua|ujian|akhir))?|kirim\s*(semua|ujian|akhir)|tinjau)\b/i;
 
-const SUBMIT_TEXT_REGEX = /^(submit|check(\s*answer)?|verify|save\s*answer)$/i;
-const NEXT_TEXT_REGEX = /^(next|next\s*question|continue)$/i;
-const MODAL_DISMISS_REGEX = /^(close|continue|ok|okay|got\s*it|next|done|dismiss)$/i;
+const SUBMIT_TEXT_REGEX =
+  /^(submit|check(\s*answer)?|verify|save\s*answer|kirim(\s*jawaban)?|periksa(\s*jawaban)?|cek(\s*jawaban)?|simpan(\s*jawaban)?|verifikasi|enviar|comprobar|soumettre|v[eé]rifier)$/i;
+const NEXT_TEXT_REGEX =
+  /^(next|next\s*question|continue|lanjut(kan)?|berikutnya|soal\s*berikutnya|pertanyaan\s*berikutnya|selanjutnya|siguiente|continuar|suivant|continuer)$/i;
+const MODAL_DISMISS_REGEX =
+  /^(close|continue|ok|okay|got\s*it|next|done|dismiss|tutup|lanjut(kan)?|mengerti|paham|berikutnya|oke)$/i;
 
 const FORBIDDEN_SELECTOR = [
   '.meowcad-actions',
@@ -29,11 +32,39 @@ const FORBIDDEN_SELECTOR = [
   '.finish-button',
   '.btn__finish',
   '[data-action="finish"]',
+  '[data-action="end-exam"]',
+  'finalscreen-view',
+  '.finalscreen',
+  '.final-screen__btn',
   '.start-button',
   '.contentActionsMain',
   '#course-outline',
   '.launchTopBar',
   'quicknav-view'
+].join(', ');
+
+const TOOLBAR_SELECTOR = 'assessment-toolbar-view, secure-toolbar-view, adaptive-toolbar-view';
+const BLOCK_STRIP_SELECTOR = 'assessment-block-strip-view, secure-block-strip-view, adaptive-block-strip-view';
+const QUESTION_COMP_SELECTOR = [
+  'mcq-view',
+  'gmcq-view',
+  'simgmcq-view',
+  'simmcq-view',
+  'object-matching-view',
+  'association-view',
+  'ordering-view',
+  'matching-view',
+  'matching-dropdown-view',
+  'matching-graphic-view',
+  'table-dropdown-view',
+  'dynamic-dropdown-view',
+  'list-picker-view',
+  'fillblanks-view',
+  'dragwords-view',
+  'textinput-view',
+  'yesno-view',
+  'slider-view',
+  '[sgpulse-type="component"]'
 ].join(', ');
 
 const MAX_QUESTIONS_LIMIT = 150;
@@ -51,6 +82,11 @@ let isRunningInThisFrame = false;
 let isManagedByWalker = false;
 let abortRequested = false;
 let listenersInitialized = false;
+let lastTerminalStatus = '';
+
+export function getExamJitterDelayMs(minMs = 700, maxMs = 1400) {
+  return minMs + Math.floor(Math.random() * (maxMs - minMs + 1));
+}
 
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -161,18 +197,16 @@ export function isSubmitActionButton(btn) {
     return true;
   }
 
-  // Adapt / sgpulse submit classes (still guarded by forbidden-text filter above)
+  // Adapt / sgpulse standard action submit classes (already guarded by FORBIDDEN_SELECTOR & FORBIDDEN_TEXT_REGEX above)
   const hasSubmitClass =
     btn.classList?.contains('submit-button') ||
     btn.classList?.contains('btn__action') ||
     btn.classList?.contains('js-btn-action') ||
-    btn.classList?.contains('buttons__action');
+    btn.classList?.contains('buttons__action') ||
+    btn.getAttribute?.('data-action') === 'submit';
 
   if (hasSubmitClass) {
-    // Only treat as submit if label is empty or contains submit/check (never Reset/Show Answer)
-    if (!text || /\b(submit|check)\b/i.test(text) || /\b(submit|check)\b/i.test(aria)) {
-      return true;
-    }
+    return true;
   }
 
   return false;
@@ -232,10 +266,7 @@ export function getQuestionSignature(solveBtn) {
     ? actionBar.id.replace(/^meowcad-actions-/, '')
     : null;
 
-  const compEl = closestAcrossShadow(
-    solveBtn,
-    'mcq-view, object-matching-view, association-view, ordering-view, matching-view, matching-dropdown-view, [sgpulse-type="component"]'
-  );
+  const compEl = closestAcrossShadow(solveBtn, QUESTION_COMP_SELECTOR);
   const blockEl = closestAcrossShadow(solveBtn, 'block-view, [sgpulse-type="block"]');
 
   const compUuid =
@@ -271,49 +302,63 @@ export function getQuestionSignature(solveBtn) {
 }
 
 /**
- * Reads the currently active block UUID from NetAcad's `.abs` carousel strip (if present).
+ * Reads the currently active block UUID from NetAcad's `.abs`, Secure, or Adaptive carousel strip (if present).
  */
-function getActiveCarouselBlockId() {
-  const activePill = deepHtmlSearch(
+export function getActiveCarouselBlockId() {
+  const strips = deepHtmlSearch(document, BLOCK_STRIP_SELECTOR, false, Infinity);
+  for (const strip of Array.isArray(strips) ? strips : []) {
+    if (!strip || !strip.isConnected || isOwnedByAnotherLoadedFrame(strip)) continue;
+    const activePill = deepHtmlSearch(
+      strip,
+      'button.block-button.active-block[data-block-id], .block-button.active-block[data-block-id], [data-block-id].active-block'
+    );
+    const id = activePill?.getAttribute?.('data-block-id');
+    if (id) return id;
+  }
+
+  const fallbackPill = deepHtmlSearch(
     document,
-    'assessment-block-strip-view button.block-button.active-block[data-block-id], button.block-button.active-block[data-block-id]'
+    'button.block-button.active-block[data-block-id], .block-button.active-block[data-block-id]'
   );
-  return activePill?.getAttribute?.('data-block-id') || null;
+  return fallbackPill?.getAttribute?.('data-block-id') || null;
 }
 
 /**
- * Reads the active question counter text (e.g. "1 of 5") from `<assessment-toolbar-view>`.
+ * Reads the active question counter text (e.g. "1 of 5") from assessment / secure / adaptive toolbars.
  */
 function getQuestionCounterLabel() {
-  const label = deepHtmlSearch(
-    document,
-    'assessment-toolbar-view .question-label, .question-label-container .question-label'
-  );
-  return (label?.innerText || label?.textContent || '').replace(/\s+/g, ' ').trim();
+  const toolbars = deepHtmlSearch(document, TOOLBAR_SELECTOR, false, Infinity);
+  for (const tb of Array.isArray(toolbars) ? toolbars : []) {
+    if (!tb || !tb.isConnected || isOwnedByAnotherLoadedFrame(tb)) continue;
+    const label = deepHtmlSearch(tb, '.question-label, .question-label-container .question-label');
+    const txt = (label?.innerText || label?.textContent || '').replace(/\s+/g, ' ').trim();
+    if (txt) return txt;
+  }
+  const fallbackLabel = deepHtmlSearch(document, '.question-label-container .question-label');
+  return (fallbackLabel?.innerText || fallbackLabel?.textContent || '').replace(/\s+/g, ' ').trim();
 }
 
 /**
  * Finds the best Submit / Check button associated with a solved question (Light DOM + Shadow DOM).
- * When `allowPageLevel` is false (e.g. multiple unsolved questions are already visible on the same page),
- * only searches inside the question's own component/block so page-level / final submit buttons are skipped.
+ * Supports standard `<assessment-toolbar-view>`, `<secure-toolbar-view>`, and `<adaptive-toolbar-view>`.
  */
 export function findSubmitButtonForQuestion(solveBtn, { allowPageLevel = true } = {}) {
-  const compEl = closestAcrossShadow(
-    solveBtn,
-    'mcq-view, object-matching-view, association-view, ordering-view, matching-view, matching-dropdown-view, [sgpulse-type="component"]'
-  );
+  const compEl = closestAcrossShadow(solveBtn, QUESTION_COMP_SELECTOR);
   const blockEl = closestAcrossShadow(solveBtn, 'block-view, [sgpulse-type="block"]');
   const articleEl = allowPageLevel
     ? closestAcrossShadow(solveBtn, 'article-view, .abs__container, .article')
     : null;
 
+  const articleToolbars = articleEl ? deepHtmlSearch(articleEl, TOOLBAR_SELECTOR, false, Infinity) : [];
+  const docToolbars = allowPageLevel ? deepHtmlSearch(document, TOOLBAR_SELECTOR, false, Infinity) : [];
+
   const searchScopes = allowPageLevel
     ? [
         compEl,
         blockEl,
-        articleEl ? deepHtmlSearch(articleEl, 'assessment-toolbar-view') : null,
+        ...(Array.isArray(articleToolbars) ? articleToolbars : []),
         articleEl,
-        deepHtmlSearch(document, 'assessment-toolbar-view')
+        ...(Array.isArray(docToolbars) ? docToolbars : [])
       ].filter(Boolean)
     : [compEl, blockEl].filter(Boolean);
 
@@ -418,10 +463,13 @@ async function clickNextAdvanceIfPresent(solveBtn, runToken) {
   const articleEl = closestAcrossShadow(solveBtn, 'article-view, .abs__container, .article');
   const pageEl = closestAcrossShadow(solveBtn, 'page-view') || document;
 
+  const articleToolbars = articleEl ? deepHtmlSearch(articleEl, TOOLBAR_SELECTOR, false, Infinity) : [];
+  const docToolbars = deepHtmlSearch(document, TOOLBAR_SELECTOR, false, Infinity);
+
   const scopes = [
-    articleEl ? deepHtmlSearch(articleEl, 'assessment-toolbar-view') : null,
+    ...(Array.isArray(articleToolbars) ? articleToolbars : []),
     articleEl,
-    deepHtmlSearch(document, 'assessment-toolbar-view'),
+    ...(Array.isArray(docToolbars) ? docToolbars : []),
     pageEl
   ].filter(Boolean);
 
@@ -443,9 +491,47 @@ async function clickNextAdvanceIfPresent(solveBtn, runToken) {
 }
 
 /**
+ * Determines whether a Solve button belongs to a paginated 1-question-per-slide assessment carousel
+ * (e.g. `1.6. Quiz` with `.abs` / `<assessment-toolbar-view>` / `<assessment-block-strip-view>`).
+ */
+export function isPaginatedCarouselQuestion(solveBtn) {
+  if (!solveBtn) return false;
+  if (closestAcrossShadow(solveBtn, 'article-view.abs, .abs__container, .abs__slide-container, .abs')) {
+    return true;
+  }
+  const activeBlockId = getActiveCarouselBlockId();
+  if (activeBlockId) {
+    const hasPerQuestionSubmit = !!findSubmitButtonForQuestion(solveBtn, { allowPageLevel: false });
+    if (!hasPerQuestionSubmit) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Clicks the carousel block-strip pill for `targetBlockId` when advancing a paginated quiz without a Next arrow.
+ */
+function clickCarouselBlockPill(targetBlockId) {
+  if (!targetBlockId) return false;
+  const strips = deepHtmlSearch(document, BLOCK_STRIP_SELECTOR, false, Infinity);
+  for (const strip of Array.isArray(strips) ? strips : []) {
+    if (!strip || !strip.isConnected || isOwnedByAnotherLoadedFrame(strip)) continue;
+    const pill = deepHtmlSearch(
+      strip,
+      `button.block-button[data-block-id="${CSS.escape(targetBlockId)}"], .block-button[data-block-id="${CSS.escape(targetBlockId)}"]`
+    );
+    if (pill && !isButtonDisabled(pill)) {
+      return clickElementSafely(pill);
+    }
+  }
+  return false;
+}
+
+/**
  * Picks the next unsolved Solve button in this frame, preferring the active carousel block.
  */
-function findNextUnsolvedButton(buttonSelector, processedKeys) {
+function findNextUnsolvedButton(buttonSelector, processedKeys, { sameSlideOnly = false, restrictBlockId = null } = {}) {
   const allBtns = deepHtmlSearch(document, buttonSelector, false, Infinity);
   const frameBtns = (Array.isArray(allBtns) ? allBtns : []).filter(btn => {
     if (!btn || !btn.isConnected) return false;
@@ -463,7 +549,15 @@ function findNextUnsolvedButton(buttonSelector, processedKeys) {
     return { btn, key, blockEl, blockId, isActiveCarouselBlock };
   });
 
-  const unsolved = candidates.filter(c => !processedKeys.has(c.key));
+  let unsolved = candidates.filter(c => !processedKeys.has(c.key));
+  if (sameSlideOnly) {
+    const targetBlockId = restrictBlockId || activeBlockId;
+    if (targetBlockId) {
+      unsolved = unsolved.filter(c => c.blockId === targetBlockId);
+    } else {
+      return null;
+    }
+  }
   if (unsolved.length === 0) return null;
 
   // Prefer the active slide's question in paginated carousels (.assessment-1q)
@@ -500,17 +594,20 @@ function showProgressToast(title, message) {
   } catch (e) { }
 }
 
-export function stopSolveAllLoop(reason = '', silent = false) {
+export function stopSolveAllLoop(reason = '', silent = false, terminalStatus = '') {
   const wasRunning = isRunningInThisFrame;
   const wasManaged = isManagedByWalker;
   abortRequested = true;
   activeRunToken++;
   isRunningInThisFrame = false;
   isManagedByWalker = false;
+  if (terminalStatus) {
+    lastTerminalStatus = terminalStatus;
+  }
 
   if (wasRunning) {
     if (!wasManaged) {
-      updateStorageState(false, '');
+      updateStorageState(false, terminalStatus || '');
     }
     if (!silent && reason) {
       showProgressToast('Solve All', reason);
@@ -523,18 +620,12 @@ export function initSolveAllGlobalGuards() {
   listenersInitialized = true;
 
   // Emergency shortcut: Escape immediately stops the Solve All loop
+  // (Alt+H Stealth Mode is strictly decoupled and NEVER stops Solve All)
   window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && isRunningInThisFrame) {
       stopSolveAllLoop('Solve All stopped (Escape).', isManagedByWalker);
     }
   }, true);
-
-  // Activating Stealth Mode (Alt + H) immediately stops the loop silently
-  onStealthModeChange((enabled) => {
-    if (enabled && isRunningInThisFrame) {
-      stopSolveAllLoop('', true);
-    }
-  });
 
   // Sync stop signals across popup and frames
   if (browser?.runtime?.id) {
@@ -611,6 +702,7 @@ export async function runAutoSolveAdvanceLoop({
   isRunningInThisFrame = true;
   isManagedByWalker = !!managedByWalker;
   abortRequested = false;
+  lastTerminalStatus = '';
 
   const processedKeys = new Set();
   let solvedCount = 0;
@@ -619,6 +711,19 @@ export async function runAutoSolveAdvanceLoop({
   let sawMultiQuestionPage = false;
 
   try {
+    const initialAiMode = typeof isAiModeResolver === 'function' ? await isAiModeResolver() : false;
+    if (initialAiMode && browser?.storage?.local?.get) {
+      try {
+        const stored = await browser.storage.local.get(['responseLogic']);
+        const logic = stored?.responseLogic || 'letter-only';
+        if (logic !== 'letter-only') {
+          const msg = 'Auto-Click requires AI Answer Mode: letter-only in Settings.';
+          stopSolveAllLoop(msg, managedByWalker, msg);
+          return { solvedCount: 0, aborted: true, error: msg };
+        }
+      } catch (e) { }
+    }
+
     if (!managedByWalker) {
       updateStorageState(true, 'Starting Solve All...');
     }
@@ -655,18 +760,30 @@ export async function runAutoSolveAdvanceLoop({
       if (shouldAbort(runToken)) break;
 
       // If AI failed or didn't click (e.g., error or non-letter-only mode), avoid submitting empty answer
+      if (solveResult && solveResult.nonLetterOnly) {
+        const msg = 'Auto-Click requires AI Answer Mode: letter-only in Settings.';
+        stopSolveAllLoop(msg, managedByWalker, msg);
+        return { solvedCount, aborted: true, error: msg };
+      }
+
       if (solveResult && solveResult.ok === false) {
         const errText = solveResult.error || 'Failed to solve question.';
-        stopSolveAllLoop(`Stopped: ${errText}`, managedByWalker);
+        stopSolveAllLoop(`Stopped: ${errText}`, managedByWalker, `Stopped: ${errText}`);
         return { solvedCount, aborted: true, error: errText };
       }
 
       const isAiMode = typeof isAiModeResolver === 'function' ? await isAiModeResolver() : false;
+      const isCarousel = isPaginatedCarouselQuestion(btn);
 
-      // Check if there are already OTHER unsolved questions rendered on this same page
+      // Check if there are OTHER unsolved questions on THIS SAME visible screen (ignore inactive carousel slides!)
       const previewProcessed = new Set(processedKeys);
       previewProcessed.add(key);
-      const hasOtherUnsolvedOnPage = !!findNextUnsolvedButton(buttonSelector, previewProcessed);
+      const hasOtherUnsolvedOnPage = isCarousel
+        ? !!findNextUnsolvedButton(buttonSelector, previewProcessed, {
+            sameSlideOnly: true,
+            restrictBlockId: nextTarget.blockId || prevBlockId
+          })
+        : !!findNextUnsolvedButton(buttonSelector, previewProcessed);
       if (hasOtherUnsolvedOnPage) {
         sawMultiQuestionPage = true;
       }
@@ -674,9 +791,9 @@ export async function runAutoSolveAdvanceLoop({
       // Step 2: Find and click Submit
       // - On multi-question pages (multiple questions rendered together), ONLY look for a per-question Submit
       //   directly bound to this question (never click a page-level/final Submit button at the bottom).
-      // - On 1-question-per-slide carousels (e.g. Checkpoint Exam), allow toolbar Submit (<assessment-toolbar-view>).
+      // - On 1-question-per-slide carousels (`1.6. Quiz` / Checkpoint Exam), ALWAYS allow toolbar Submit (`<assessment-toolbar-view>`).
       const submitResult = await waitAndClickSubmit(btn, runToken, {
-        allowPageLevel: !hasOtherUnsolvedOnPage && !sawMultiQuestionPage
+        allowPageLevel: isCarousel ? true : (!hasOtherUnsolvedOnPage && !sawMultiQuestionPage)
       });
       if (shouldAbort(runToken)) break;
 
@@ -705,9 +822,9 @@ export async function runAutoSolveAdvanceLoop({
       stuckRetries = 0;
       lastStuckKey = null;
 
-      // Fast-path: if another unsolved question is ALREADY rendered on screen, skip transition waits!
+      // Fast-path: on flat multi-question pages, skip transition waits and go straight to next rendered question
       const immediateNext = findNextUnsolvedButton(buttonSelector, processedKeys);
-      if (immediateNext && (!submitResult.clicked || hasOtherUnsolvedOnPage)) {
+      if (!isCarousel && immediateNext && (!submitResult.clicked || hasOtherUnsolvedOnPage)) {
         const fastDelayMs = isAiMode ? AI_CYCLE_DELAY_MS : VERTICAL_FAST_NATIVE_DELAY_MS;
         if (!(await abortableSleep(fastDelayMs, runToken))) break;
         continue;
@@ -721,30 +838,41 @@ export async function runAutoSolveAdvanceLoop({
         if (!clickedNext) {
           const remainingNow = findNextUnsolvedButton(buttonSelector, processedKeys);
           if (!remainingNow) break;
+          if (isCarousel && remainingNow.blockId && remainingNow.blockId !== prevBlockId) {
+            clickCarouselBlockPill(remainingNow.blockId);
+            await abortableSleep(260, runToken);
+          }
         }
       } else {
         // Brief settle after Submit click for feedback modal / slide transition
-        if (!(await abortableSleep(140, runToken))) break;
+        if (!(await abortableSleep(160, runToken))) break;
 
         // Step 3: Dismiss feedback modal if one popped up
         await dismissFeedbackModalIfPresent(runToken);
         if (shouldAbort(runToken)) break;
 
-        // Step 4: Check if question already changed automatically; if not, try clicking Next / Continue / Trickle
+        // Step 4: Check if question already changed automatically; if not, click Next or the next carousel block pill
         const currentBlockId = getActiveCarouselBlockId();
         const currentCounter = getQuestionCounterLabel();
         const alreadyAdvanced =
           (prevBlockId && currentBlockId && currentBlockId !== prevBlockId) ||
           (prevCounter && currentCounter && currentCounter !== prevCounter) ||
-          !!findNextUnsolvedButton(buttonSelector, processedKeys);
+          (!isCarousel && !!findNextUnsolvedButton(buttonSelector, processedKeys));
 
         if (!alreadyAdvanced) {
-          await clickNextAdvanceIfPresent(btn, runToken);
+          const clickedNext = await clickNextAdvanceIfPresent(btn, runToken);
           if (shouldAbort(runToken)) break;
+          if (!clickedNext && isCarousel) {
+            const nextCarouselTarget = findNextUnsolvedButton(buttonSelector, processedKeys);
+            if (nextCarouselTarget?.blockId && nextCarouselTarget.blockId !== currentBlockId) {
+              clickCarouselBlockPill(nextCarouselTarget.blockId);
+              await abortableSleep(260, runToken);
+            }
+          }
         }
       }
 
-      // Step 5: Wait for a new unsolved question to mount & get its Solve button injected
+      // Step 5: Wait for a new unsolved question (or active slide update)
       const waitStart = Date.now();
       let upcoming = findNextUnsolvedButton(buttonSelector, processedKeys);
       while (!upcoming && Date.now() - waitStart < NEXT_QUESTION_TIMEOUT_MS) {
@@ -760,8 +888,20 @@ export async function runAutoSolveAdvanceLoop({
         break;
       }
 
-      // Safe pacing delay between question cycles (Native: ~300ms, AI/Exam: ~700ms)
-      const cycleDelayMs = isAiMode ? AI_CYCLE_DELAY_MS : NATIVE_CYCLE_DELAY_MS;
+      // Ensure carousel is actually positioned on `upcoming.blockId` if still stuck on old slide
+      if (isCarousel) {
+        const activeNow = getActiveCarouselBlockId();
+        if (activeNow && upcoming.blockId && upcoming.blockId !== activeNow) {
+          clickCarouselBlockPill(upcoming.blockId);
+          await abortableSleep(260, runToken);
+        }
+      }
+
+      // Natural randomized pacing between exam/AI questions (700–1400ms) for realistic xAPI telemetry
+      const isExamToolbarPresent = !!deepHtmlSearch(document, TOOLBAR_SELECTOR);
+      const cycleDelayMs = (isAiMode || isExamToolbarPresent)
+        ? getExamJitterDelayMs(700, 1400)
+        : NATIVE_CYCLE_DELAY_MS;
       if (!(await abortableSleep(cycleDelayMs, runToken))) break;
     }
 
@@ -776,16 +916,18 @@ export async function runAutoSolveAdvanceLoop({
     return { solvedCount, aborted: wasAborted };
   } catch (err) {
     console.error('NetAcad Pokoe Jos: Solve All error', err);
+    const errMsg = err?.message || 'Unexpected error.';
+    lastTerminalStatus = `Stopped: ${errMsg}`;
     if (!managedByWalker) {
-      showProgressToast('Solve All Error', err?.message || 'Unexpected error.');
+      showProgressToast('Solve All Error', errMsg);
     }
-    return { solvedCount, aborted: true, error: err?.message || 'Unexpected error.' };
+    return { solvedCount, aborted: true, error: errMsg };
   } finally {
     if (runToken === activeRunToken) {
       isRunningInThisFrame = false;
       isManagedByWalker = false;
       if (!managedByWalker) {
-        updateStorageState(false, '');
+        updateStorageState(false, lastTerminalStatus || '');
       }
     }
   }

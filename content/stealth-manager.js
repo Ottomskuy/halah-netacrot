@@ -2,11 +2,13 @@ import { deepHtmlSearch } from "./domHelper.js";
 
 const browser = chrome;
 const STEALTH_SELECTOR = '[id^="meowcad-actions-"], .visual-extractor-actions, .meowcad-actions';
+const TOAST_IDS = new Set(['active-meow-toast', 'ai-inpage-answer']);
 
 let stealthEnabled = false;
 let initialized = false;
 let spaObserver = null;
 let stealthSweepTimer = null;
+const pendingAddedNodes = new Set();
 const stealthListeners = new Set();
 
 export const isStealthModeActive = () => stealthEnabled;
@@ -49,6 +51,7 @@ export const applyStealthToAllInjectedUI = (enabled = stealthEnabled) => {
   } catch (e) { }
 
   docs.forEach(doc => {
+    if (typeof doc?.getElementById !== 'function') return;
     ['active-meow-toast', 'ai-inpage-answer'].forEach(id => {
       const toast = doc.getElementById(id);
       if (toast) {
@@ -62,14 +65,82 @@ export const applyStealthToAllInjectedUI = (enabled = stealthEnabled) => {
   });
 };
 
-const scheduleStealthSweep = () => {
+function applyStealthToSingleNode(el, enabled) {
+  if (!el || !el.style) return;
+  if (enabled) {
+    el.style.setProperty('display', 'none', 'important');
+  } else {
+    el.style.setProperty('display', 'flex');
+  }
+}
+
+/**
+ * Targeted subtree check for `addedNodes` only (avoids full-document scanning during mutations).
+ */
+export const applyStealthToSubtree = (rootNode, enabled = stealthEnabled) => {
+  if (!rootNode || rootNode.nodeType !== 1) return;
+
+  if (TOAST_IDS.has(rootNode.id)) {
+    if (enabled) rootNode.style?.setProperty?.('display', 'none', 'important');
+    else rootNode.style?.removeProperty?.('display');
+    return;
+  }
+
+  if (rootNode.matches?.(STEALTH_SELECTOR)) {
+    applyStealthToSingleNode(rootNode, enabled);
+    return;
+  }
+
+  if (typeof rootNode.querySelectorAll === 'function') {
+    try {
+      const matches = rootNode.querySelectorAll(STEALTH_SELECTOR);
+      matches.forEach(el => applyStealthToSingleNode(el, enabled));
+    } catch (e) { }
+  }
+  if (rootNode.shadowRoot) {
+    const shadowMatches = deepHtmlSearch(rootNode.shadowRoot, STEALTH_SELECTOR, false, Infinity);
+    if (Array.isArray(shadowMatches)) {
+      shadowMatches.forEach(el => applyStealthToSingleNode(el, enabled));
+    }
+  }
+};
+
+const flushPendingStealthNodes = () => {
+  if (!stealthEnabled || pendingAddedNodes.size === 0) {
+    pendingAddedNodes.clear();
+    return;
+  }
+  const nodes = Array.from(pendingAddedNodes);
+  pendingAddedNodes.clear();
+  for (const node of nodes) {
+    if (node && node.isConnected !== false) {
+      applyStealthToSubtree(node, true);
+    }
+  }
+};
+
+const scheduleStealthSweep = (addedNodes = null) => {
   if (!stealthEnabled) return;
+  if (addedNodes) {
+    for (const node of addedNodes) {
+      if (node && node.nodeType === 1) {
+        pendingAddedNodes.add(node);
+      }
+    }
+    if (pendingAddedNodes.size === 0) return;
+  }
   if (stealthSweepTimer) clearTimeout(stealthSweepTimer);
   stealthSweepTimer = setTimeout(() => {
-    if (stealthEnabled) {
+    if (!stealthEnabled) {
+      pendingAddedNodes.clear();
+      return;
+    }
+    if (pendingAddedNodes.size > 0) {
+      flushPendingStealthNodes();
+    } else {
       applyStealthToAllInjectedUI(true);
     }
-  }, 80);
+  }, 260);
 };
 
 const syncSpaStealthObserver = (enabled) => {
@@ -78,6 +149,7 @@ const syncSpaStealthObserver = (enabled) => {
       spaObserver.disconnect();
       spaObserver = null;
     }
+    pendingAddedNodes.clear();
     return;
   }
 
@@ -85,9 +157,20 @@ const syncSpaStealthObserver = (enabled) => {
   const rootTarget = document.body || document.documentElement;
   if (!rootTarget) return;
 
-  // Guard against newly rendered buttons when user navigates chapters (<page-view> swap) in SPA
-  spaObserver = new MutationObserver(() => {
-    scheduleStealthSweep();
+  // Inspect ONLY addedNodes with 260ms trailing debounce (zero full-document scans)
+  spaObserver = new MutationObserver((mutations) => {
+    if (!stealthEnabled || document.hidden) return;
+    const collected = [];
+    for (const m of mutations) {
+      if (m.addedNodes && m.addedNodes.length > 0) {
+        for (const n of m.addedNodes) {
+          if (n && n.nodeType === 1) collected.push(n);
+        }
+      }
+    }
+    if (collected.length > 0) {
+      scheduleStealthSweep(collected);
+    }
   });
   spaObserver.observe(rootTarget, { childList: true, subtree: true });
 };
