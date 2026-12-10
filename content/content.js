@@ -4,14 +4,82 @@ import "./visual-extractor.js";
 
 let isSuspendRunning = false;
 const components = [];
+const componentSourceUrls = new Map(); // component._id -> normalized sourceUrl
 const componentMeta = new Map();
 let questions = [];
 window.netacadNativeQuestions = questions;
 window.netacadComponents = components;
 window.netacadComponentMeta = componentMeta;
 window.__meowcadComponentsLoading = false;
+let activeComponentLoads = 0;
 const componentUrls = [];
 let updateUIFilter = null;
+
+const normalizeUrl = (url) => {
+  if (!url || typeof url !== 'string') return '';
+  try {
+    return new URL(url, window.location?.href || undefined).href;
+  } catch (e) {
+    return url.trim();
+  }
+};
+
+/**
+ * Returns true when running inside the outer React LMS Shell (`/launch`)
+ * rather than an Adapt / SocialGoodPulse player frame.
+ * The outer shell must NOT claim `componentsUrl` delivery or fetch `components.json`.
+ */
+export function isOuterLmsShellFrame({
+  isTop = typeof window !== 'undefined' && window === window.top,
+  pathname = typeof window !== 'undefined' ? (window.location?.pathname || '') : '',
+  hash = typeof window !== 'undefined' ? (window.location?.hash || '') : '',
+  hasAppRoot = typeof document !== 'undefined' && !!document.querySelector?.('app-root')
+} = {}) {
+  if (!isTop || hasAppRoot) return false;
+  if (/\/authoring-resources\//i.test(pathname)) return false;
+  if (/^#\/(courses|id|assessments?|exams?|content)\//i.test(hash)) return false;
+  return /\/launch\b/i.test(pathname);
+}
+
+/**
+ * Extracts the Adapt course base path prefix (matching `sgpulse.js` `this.params`)
+ * from a hash like `#/courses/<c>/<m>/id/<id>`, `#/courses/content/<name>/`, `#/id/<id>`, etc.
+ */
+export function extractAdaptHashPrefix(hash = '') {
+  if (!hash || typeof hash !== 'string') return null;
+  const rawHashPath = hash.startsWith('#') ? hash.slice(1) : hash;
+  if (!rawHashPath) return null;
+
+  let parts = rawHashPath.split('/').filter(Boolean);
+  const idIdx = parts.findIndex((p) => p.toLowerCase() === 'id');
+  if (idIdx >= 0) {
+    parts = parts.slice(0, idIdx);
+  }
+  return parts.length > 0 ? `${parts.join('/')}/` : '';
+}
+
+/**
+ * Checks whether a cached `componentsUrl` from `background.js` is compatible with
+ * the current frame's Adapt course/module path so a stale URL from a previously visited
+ * module cannot overwrite an Exam's `components.json`.
+ */
+export function isComponentsUrlCompatibleWithFrame(url, {
+  href = typeof window !== 'undefined' ? (window.location?.href || '') : '',
+  hash = typeof window !== 'undefined' ? (window.location?.hash || '') : ''
+} = {}) {
+  if (!url || typeof url !== 'string') return false;
+  const prefix = extractAdaptHashPrefix(hash);
+  if (!prefix) return true; // Cannot determine course prefix from hash -> allow fallback URL
+
+  try {
+    const baseDirUrl = new URL('./', href);
+    const expectedBase = new URL(prefix, baseDirUrl).href;
+    const normalizedCandidate = new URL(url, href).href;
+    return normalizedCandidate.startsWith(expectedBase);
+  } catch (e) {
+    return true;
+  }
+}
 
 export const registerUIUpdater = (callback) => {
   updateUIFilter = callback;
@@ -32,52 +100,64 @@ const processedOpenTextButtons = new WeakSet();
 const processedTableOptions = new WeakSet();
 const processedFillBlankOptions = new WeakSet();
 
-const handleComponentsUrl = async (url) => {
-  if (!url || typeof url !== 'string' || componentUrls.includes(url)) return false;
-  componentUrls.push(url);
+export const handleComponentsUrl = async (url, { source = 'unknown' } = {}) => {
+  if (isOuterLmsShellFrame()) return false;
+  const normalized = normalizeUrl(url);
+  if (!normalized || componentUrls.includes(normalized)) return false;
+
+  // Guard: never let a stale cached URL from a previous module overwrite the active module/exam
+  if (source === 'last-cached' && !isComponentsUrlCompatibleWithFrame(normalized)) {
+    return false;
+  }
+
+  componentUrls.push(normalized);
+  activeComponentLoads++;
   window.__meowcadComponentsLoading = true;
   try {
-    const loaded = await setComponents(url);
+    const loaded = await setComponents(normalized, { source });
     if (loaded) {
       suspendMain();
     } else {
-      // Allow retry if fetch returned non-OK (e.g. before language resolved)
-      const idx = componentUrls.indexOf(url);
+      // Allow retry if fetch returned non-OK (e.g. 404 from guessed deterministic path or transient error)
+      const idx = componentUrls.indexOf(normalized);
       if (idx !== -1) componentUrls.splice(idx, 1);
     }
     return loaded;
   } finally {
-    window.__meowcadComponentsLoading = false;
+    activeComponentLoads = Math.max(0, activeComponentLoads - 1);
+    window.__meowcadComponentsLoading = activeComponentLoads > 0;
   }
 };
 
 /**
  * Deterministically reconstructs the Adapt `components.json` URL from the iframe hash & active language
- * (`sgpulse.js` pattern: `<base>courses/<courseUuid>/<moduleUuid>/<lang>/components.json`),
- * eliminating dependence on `chrome.webRequest` (immune to HTTP/memory cache & pre-opened tabs).
+ * using `sgpulse.js`'s exact `params` algorithm (`<base><hashPrefix><lang>/components.json`),
+ * supporting both standard Modules (`#/courses/<c>/<m>/id/<id>`) and Exam / standalone layouts
+ * (`#/courses/content/<name>/`, `#/id/<id>`, `/authoring-resources/...`, etc.).
+ * Returns `null` cleanly if not in an Adapt frame; never blocks `webRequest` fallback on 404.
  */
 export async function resolveDeterministicComponentsUrl({
   href = window.location?.href || '',
   hash = window.location?.hash || '',
   search = window.location?.search || '',
   htmlLang = document?.documentElement?.getAttribute?.('lang') || '',
+  hasAppRoot = typeof document !== 'undefined' && !!document.querySelector?.('app-root'),
   fetchImpl = typeof fetch === 'function' ? fetch : null
 } = {}) {
-  if (!href || !hash) return null;
+  if (!href) return null;
 
   const isAuthoringFrame =
-    /\/authoring-resources\//i.test(href) || /^#\/courses\//i.test(hash);
+    /\/authoring-resources\//i.test(href) ||
+    /^#\/(courses|id|assessments?|exams?|content)\//i.test(hash) ||
+    hasAppRoot;
   if (!isAuthoringFrame) return null;
 
-  const rawHashPath = hash.startsWith('#') ? hash.slice(1) : hash;
-  if (!rawHashPath || !rawHashPath.includes('courses/')) return null;
-
-  let parts = rawHashPath.split('/').filter(Boolean);
-  const idIdx = parts.indexOf('id');
-  if (idIdx > 0) {
-    parts = parts.slice(0, idIdx);
-  }
-  if (parts.length < 3 || parts[0].toLowerCase() !== 'courses') {
+  let hashPrefix = '';
+  if (hash) {
+    const extracted = extractAdaptHashPrefix(hash);
+    if (extracted === null) return null;
+    hashPrefix = extracted;
+  } else if (!/\/authoring-resources\//i.test(href) && !hasAppRoot) {
     return null;
   }
 
@@ -85,7 +165,7 @@ export async function resolveDeterministicComponentsUrl({
   let courseBaseUrl;
   try {
     baseDirUrl = new URL('./', href);
-    courseBaseUrl = new URL(`${parts.join('/')}/`, baseDirUrl);
+    courseBaseUrl = hashPrefix ? new URL(hashPrefix, baseDirUrl) : baseDirUrl;
   } catch (e) {
     return null;
   }
@@ -129,57 +209,86 @@ export async function resolveDeterministicComponentsUrl({
 
 let lastDeterministicHash = '';
 const tryLoadDeterministicComponents = async () => {
+  if (isOuterLmsShellFrame()) return false;
   try {
     const url = await resolveDeterministicComponentsUrl();
-    if (!url) return;
-    const loaded = await handleComponentsUrl(url);
-    if (!loaded && typeof fetch === 'function') {
+    if (!url) return false;
+    const loaded = await handleComponentsUrl(url, { source: 'deterministic' });
+    if (loaded) return true;
+
+    if (typeof fetch === 'function') {
       // Fallback: if chosen lang returned 404, consult config.json for _defaultLanguage
       const fallbackUrl = await resolveDeterministicComponentsUrl({ htmlLang: '', search: '' });
       if (fallbackUrl && fallbackUrl !== url) {
-        await handleComponentsUrl(fallbackUrl);
+        return await handleComponentsUrl(fallbackUrl, { source: 'deterministic' });
       }
     }
+    return false;
+  } catch (e) {
+    return false;
+  }
+};
+
+const pullLastCachedComponentsUrl = () => {
+  if (isOuterLmsShellFrame() || !browser?.runtime?.id) return;
+  try {
+    browser.runtime.sendMessage(
+      { type: 'GET_LAST_COMPONENTS_URL', action: 'GET_LAST_COMPONENTS_URL' },
+      async (res) => {
+        if (browser.runtime?.lastError) return;
+        const candidates = [];
+        if (res?.componentsUrl) candidates.push(res.componentsUrl);
+        if (Array.isArray(res?.recentComponentsUrls)) {
+          for (const u of res.recentComponentsUrls) {
+            if (u && !candidates.includes(u)) candidates.push(u);
+          }
+        }
+        for (const candidate of candidates) {
+          if (!isComponentsUrlCompatibleWithFrame(candidate)) continue;
+          const loaded = await handleComponentsUrl(candidate, { source: 'last-cached' });
+          if (loaded) break;
+        }
+      }
+    );
   } catch (e) { }
 };
 
 browser.runtime.onMessage.addListener((request, _sender, sendResponse) => {
   if (request?.componentsUrl && typeof request.componentsUrl === 'string') {
-    sendResponse?.({ ok: true });
-    handleComponentsUrl(request.componentsUrl);
+    if (isOuterLmsShellFrame()) {
+      sendResponse?.({ ok: false, handled: false, ignored: 'lms-shell' });
+      return false;
+    }
+    sendResponse?.({ ok: true, handled: true });
+    handleComponentsUrl(request.componentsUrl, { source: 'webRequest' });
   }
 });
 
-// 1. Deterministic load immediately on boot + on SPA hashchange inside `/authoring-resources/`
-if (typeof window !== 'undefined') {
+// 1. Deterministic load immediately on boot + on SPA hashchange inside Adapt frames
+// 2. Pull last cached componentsUrl from background.js ONLY after deterministic attempt
+//    (and filtered by course prefix) so stale URLs never race or wipe Exam components.
+if (typeof window !== 'undefined' && !isOuterLmsShellFrame()) {
   lastDeterministicHash = window.location?.hash || '';
-  tryLoadDeterministicComponents();
+  tryLoadDeterministicComponents().then((loaded) => {
+    if (!loaded) {
+      pullLastCachedComponentsUrl();
+    }
+  });
 
   window.addEventListener('hashchange', () => {
     const currentHash = window.location?.hash || '';
     if (currentHash && currentHash !== lastDeterministicHash) {
       lastDeterministicHash = currentHash;
-      tryLoadDeterministicComponents();
+      tryLoadDeterministicComponents().then((loaded) => {
+        if (!loaded) {
+          pullLastCachedComponentsUrl();
+        }
+      });
     }
   });
 }
 
-// 2. Fallback: proactively pull last cached componentsUrl from background.js
-if (browser?.runtime?.id) {
-  try {
-    browser.runtime.sendMessage(
-      { type: 'GET_LAST_COMPONENTS_URL', action: 'GET_LAST_COMPONENTS_URL' },
-      (res) => {
-        if (browser.runtime?.lastError) return;
-        if (res?.componentsUrl) {
-          handleComponentsUrl(res.componentsUrl);
-        }
-      }
-    );
-  } catch (e) { }
-}
-
-const setComponents = async url => {
+const setComponents = async (url, { source = 'unknown' } = {}) => {
   const getTextContentOfText = htmlString => {
     const parser = new DOMParser();
     const doc = parser.parseFromString(htmlString, 'text/html');
@@ -193,41 +302,53 @@ const setComponents = async url => {
       return false;
 
     let rawJson = await res.json();
+    if (!Array.isArray(rawJson))
+      return false;
 
     // Expose raw metadata for ALL components (not only quiz `_items`) for Auto-Walker
-    if (Array.isArray(rawJson)) {
-      for (const raw of rawJson) {
-        if (!raw || !raw._id) continue;
-        componentMeta.set(raw._id, {
-          _id: raw._id,
-          _parentId: raw._parentId || null,
-          _component: raw._component || null,
-          _setCompletionOn: raw._setCompletionOn || null,
-          _pageLevelProgress: raw._pageLevelProgress ? { ...raw._pageLevelProgress } : null,
-          _isOptional: !!raw._isOptional
-        });
-      }
-    }
-
-    let json = (Array.isArray(rawJson) ? rawJson : [])
-      .filter(component => component && Array.isArray(component._items) && component._items.length > 0)
-      .filter(component => !components.map(c => c._id).includes(component._id))
-      .map(component => {
-        component.body = getTextContentOfText(component.body || '');
-        return component;
+    for (const raw of rawJson) {
+      if (!raw || !raw._id) continue;
+      componentMeta.set(raw._id, {
+        _id: raw._id,
+        _parentId: raw._parentId || null,
+        _component: raw._component || null,
+        _setCompletionOn: raw._setCompletionOn || null,
+        _pageLevelProgress: raw._pageLevelProgress ? { ...raw._pageLevelProgress } : null,
+        _isOptional: !!raw._isOptional
       });
-
-    // Clear old components that are no longer in the DOM before adding new ones
-    // This prevents the array from growing indefinitely across page navigations
-    const activeIds = new Set();
-    for (const c of components) {
-      if (deepHtmlSearch(document, `.${CSS.escape(c._id)}`)) {
-        activeIds.add(c._id);
-      }
     }
-    const activeComponents = components.filter(c => activeIds.has(c._id));
+
+    const incoming = rawJson
+      .filter(component => component && component._id && Array.isArray(component._items) && component._items.length > 0)
+      .map(component => ({
+        ...component,
+        body: getTextContentOfText(component.body || '')
+      }));
+
+    // Non-destructive merge:
+    // - Never wipe already-loaded Exam components simply because questions aren't mounted yet
+    //   (e.g. still on Start Screen or carousel slides 2..50).
+    // - Evict components from a DIFFERENT older URL only when this fetch supplies new items
+    //   AND those older components are not currently mounted in the DOM.
+    const incomingIds = new Set(incoming.map(c => c._id));
+    const keptExisting = components.filter(c => {
+      if (incomingIds.has(c._id)) return false; // Will be refreshed by `incoming`
+      const prevUrl = componentSourceUrls.get(c._id);
+      if (prevUrl === url) return true;
+      if (incoming.length === 0) return true; // Never wipe existing questions on an empty-quiz module fetch
+      // Keep components from another URL if still mounted in DOM
+      return !!(
+        deepHtmlSearch(document, `.${CSS.escape(c._id)}`) ||
+        deepHtmlSearch(document, `[modelid="${CSS.escape(c._id)}"]`)
+      );
+    });
+
+    for (const c of incoming) {
+      componentSourceUrls.set(c._id, url);
+    }
+
     components.length = 0;
-    components.push(...activeComponents, ...json);
+    components.push(...keptExisting, ...incoming);
     return true;
   } catch (e) {
     console.error(e);
@@ -249,7 +370,9 @@ export const setQuestionSections = async (retryCount = 0) => {
       continue;
     }
 
-    const questionDiv = deepHtmlSearch(document, `.${CSS.escape(component._id)}`);
+    const questionDiv =
+      deepHtmlSearch(document, `.${CSS.escape(component._id)}`) ||
+      deepHtmlSearch(document, `[modelid="${CSS.escape(component._id)}"]`);
 
     if (questionDiv) {
       isAtLeaseOneSet = true;
@@ -287,14 +410,26 @@ export const setQuestionSections = async (retryCount = 0) => {
   }
 };
 
-const findQuestionElement = document => {
+const findQuestionElement = (rootNode, preferredBody = '') => {
+  const trimmedPreferred = (preferredBody || '').trim();
+  if (trimmedPreferred) {
+    const direct = deepHtmlFindByTextContent(rootNode, trimmedPreferred);
+    if (direct) return direct;
+    return (
+      deepHtmlSearch(rootNode, '.mcq__body-inner, .matching__body-inner, .component__body-inner, .mcq__prompt, .question-text') ||
+      null
+    );
+  }
   for (const component of components) {
-    const questionElement = deepHtmlFindByTextContent(document, component.body);
+    const bodyText = (component?.body || '').trim();
+    if (!bodyText) continue;
+    const questionElement = deepHtmlFindByTextContent(rootNode, bodyText);
 
     if (questionElement) {
       return questionElement;
     }
   }
+  return null;
 };
 
 const findAnswerInputsBasic = (document, questionId, answersLength, inputs = []) => {
@@ -334,10 +469,10 @@ export const setQuestionElements = () => {
       null;
 
     if (question.questionType === 'basic') {
-      question.questionElement = findQuestionElement(question.questionDiv) || resolveFallbackAnchor();
+      question.questionElement = findQuestionElement(question.questionDiv, question.questionBody) || resolveFallbackAnchor();
       question.inputs = findAnswerInputsBasic(question.questionDiv, question.id, question.answersLength) || [];
     } else if (question.questionType === 'match') {
-      question.questionElement = findQuestionElement(question.questionDiv) || resolveFallbackAnchor();
+      question.questionElement = findQuestionElement(question.questionDiv, question.questionBody) || resolveFallbackAnchor();
       question.inputs = findAnswerInputsMatch(question.questionDiv, question.answersLength) || [];
     } else if (question.questionType === 'dropdownSelect') {
       setDropdownSelectQuestions(question);
@@ -712,7 +847,9 @@ const removeTagsFromString = string => string.replace(/<[^>]*>?/gm, '').trim();
 
 const setIsReady = () => {
   for (const component of components) {
-    const questionDiv = deepHtmlSearch(document, `.${CSS.escape(component._id)}`);
+    const questionDiv =
+      deepHtmlSearch(document, `.${CSS.escape(component._id)}`) ||
+      deepHtmlSearch(document, `[modelid="${CSS.escape(component._id)}"]`);
 
     if (questionDiv)
       return true;
@@ -723,6 +860,7 @@ const setIsReady = () => {
 
 const main = async () => {
   questions = [];
+  window.netacadNativeQuestions = questions;
   await setQuestionSections();
   setQuestionElements();
   initClickListeners();
@@ -747,41 +885,50 @@ const suspendMain = () => {
   const interval = setInterval(checking, 450);
 };
 
-if (window) {
+if (typeof window !== 'undefined') {
   setInterval(() => {
-    if (components.length === 0) {
+    if (isOuterLmsShellFrame() || components.length === 0) {
       return;
     }
 
     if (isSuspendRunning)
       return;
 
-    let visibleContainers = 0;
+    const foundIds = new Set();
     try {
-      const allSelectors = components.map(c => `.${CSS.escape(c._id)}`).join(', ');
-      const shadowHostsSelector = 'app-root, page-view, article-view, block-view, mcq-view, matching-dropdown-view, object-matching-view, association-view, ordering-view, matching-view, fill-in-the-blank-view, heading-view, base-view, mcq-item-view, true-false-view, true-false-question-view, generic-activity-view, activity-view, text-view, html-view, container-view, question-view, lib-assessment-player, assessment-player, assessment-view';
-      const hosts = [document, ...Array.from(document.querySelectorAll(shadowHostsSelector))];
-      const foundIds = new Set();
-
-      for (const host of hosts) {
-        const root = host.shadowRoot || host;
-        if (root && root.querySelectorAll) {
-          const matches = root.querySelectorAll(allSelectors);
-          matches.forEach(el => {
-            components.forEach(c => {
-              if (el.classList.contains(c._id)) foundIds.add(c._id);
-            });
-          });
+      const allSelectors = components
+        .filter(c => c && c._id)
+        .map(c => `.${CSS.escape(c._id)}, [modelid="${CSS.escape(c._id)}"]`)
+        .join(', ');
+      if (allSelectors) {
+        const matches = deepHtmlSearch(document, allSelectors, false, Infinity);
+        if (Array.isArray(matches)) {
+          for (const el of matches) {
+            if (!el) continue;
+            const modelAttr = el.getAttribute?.('modelid');
+            if (modelAttr && components.some(c => c._id === modelAttr)) {
+              foundIds.add(modelAttr);
+            }
+            for (const c of components) {
+              if (c?._id && el.classList?.contains(c._id)) {
+                foundIds.add(c._id);
+              }
+            }
+          }
         }
       }
-      visibleContainers = foundIds.size;
     } catch (e) {
       console.error("Polling error:", e);
     }
 
-    const processedCount = questions.filter(q => !q.parentId).length;
+    const processedQuestions = questions.filter(q => !q.parentId);
+    const processedIds = new Set(processedQuestions.map(q => q.id));
+    const hasDisconnected = processedQuestions.some(q => q.questionDiv && !q.questionDiv.isConnected);
+    const idsDiffer =
+      foundIds.size !== processedIds.size ||
+      Array.from(foundIds).some(id => !processedIds.has(id));
 
-    if (visibleContainers !== processedCount) {
+    if (idsDiffer || hasDisconnected) {
       suspendMain();
     }
   }, 450);

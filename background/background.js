@@ -190,12 +190,15 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     if (request?.type === 'GET_LAST_COMPONENTS_URL' || request?.action === 'GET_LAST_COMPONENTS_URL') {
         const tabId = sender?.tab?.id;
         if (typeof tabId !== 'number' || tabId < 0) {
-            sendResponse({ componentsUrl: null });
+            sendResponse({ componentsUrl: null, recentComponentsUrls: [] });
             return false;
         }
-        getLastComponentsUrlForTab(tabId)
-            .then((componentsUrl) => sendResponse({ componentsUrl: componentsUrl || null }))
-            .catch(() => sendResponse({ componentsUrl: null }));
+        getLastComponentsStateForTab(tabId)
+            .then((state) => sendResponse({
+                componentsUrl: state?.lastUrl || null,
+                recentComponentsUrls: state?.recentUrls || []
+            }))
+            .catch(() => sendResponse({ componentsUrl: null, recentComponentsUrls: [] }));
         return true;
     }
 
@@ -281,37 +284,52 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
 // Curriculum `components.json` Interceptor (per-tab targeted delivery + session persistence)
 const browser = chrome;
-const lastComponentsUrlByTab = new Map();
-const SESSION_COMPONENTS_KEY = 'lastComponentsUrlByTab';
+const lastComponentsStateByTab = new Map(); // tabId -> { lastUrl, recentUrls: string[] }
+const SESSION_COMPONENTS_KEY = 'lastComponentsStateByTab';
+const MAX_RECENT_COMPONENTS_URLS = 8;
+
+function mergeComponentsState(prevState, url) {
+    const prevRecent = Array.isArray(prevState?.recentUrls) ? prevState.recentUrls : [];
+    const recentUrls = [url, ...prevRecent.filter((u) => u && u !== url)].slice(0, MAX_RECENT_COMPONENTS_URLS);
+    return { lastUrl: url, recentUrls };
+}
 
 async function saveLastComponentsUrlForTab(tabId, url) {
-    lastComponentsUrlByTab.set(tabId, url);
+    const nextState = mergeComponentsState(lastComponentsStateByTab.get(tabId), url);
+    lastComponentsStateByTab.set(tabId, nextState);
     try {
         if (browser.storage?.session) {
             const res = await browser.storage.session.get([SESSION_COMPONENTS_KEY]);
-            const mapObj = { ...(res?.[SESSION_COMPONENTS_KEY] || {}), [String(tabId)]: url };
+            const mapObj = { ...(res?.[SESSION_COMPONENTS_KEY] || {}) };
+            mapObj[String(tabId)] = mergeComponentsState(mapObj[String(tabId)], url);
             await browser.storage.session.set({ [SESSION_COMPONENTS_KEY]: mapObj });
         }
     } catch (e) { }
 }
 
-async function getLastComponentsUrlForTab(tabId) {
-    if (lastComponentsUrlByTab.has(tabId)) {
-        return lastComponentsUrlByTab.get(tabId);
+async function getLastComponentsStateForTab(tabId) {
+    if (lastComponentsStateByTab.has(tabId)) {
+        return lastComponentsStateByTab.get(tabId);
     }
     try {
         if (browser.storage?.session) {
             const res = await browser.storage.session.get([SESSION_COMPONENTS_KEY]);
-            const url = res?.[SESSION_COMPONENTS_KEY]?.[String(tabId)] || null;
-            if (url) lastComponentsUrlByTab.set(tabId, url);
-            return url;
+            const entry = res?.[SESSION_COMPONENTS_KEY]?.[String(tabId)] || null;
+            if (entry?.lastUrl) {
+                const normalized = {
+                    lastUrl: entry.lastUrl,
+                    recentUrls: Array.isArray(entry.recentUrls) ? entry.recentUrls : [entry.lastUrl]
+                };
+                lastComponentsStateByTab.set(tabId, normalized);
+                return normalized;
+            }
         }
     } catch (e) { }
-    return null;
+    return { lastUrl: null, recentUrls: [] };
 }
 
 async function clearLastComponentsUrlForTab(tabId) {
-    lastComponentsUrlByTab.delete(tabId);
+    lastComponentsStateByTab.delete(tabId);
     try {
         if (browser.storage?.session) {
             const res = await browser.storage.session.get([SESSION_COMPONENTS_KEY]);
@@ -328,35 +346,50 @@ if (browser.tabs?.onRemoved?.addListener) {
     });
 }
 
-function deliverComponentsUrlToTab(tabId, frameId, url) {
+export function deliverComponentsUrlToTab(
+    tabId,
+    frameId,
+    url,
+    {
+        tabsApi = browser.tabs,
+        maxAttempts = 25,
+        retryDelayMs = 800,
+        scheduleFn = setTimeout
+    } = {}
+) {
     const payload = { componentsUrl: url };
     let attempts = 0;
-    const maxAttempts = 6;
 
     const tryDeliver = async () => {
         attempts++;
-        let targetDelivered = false;
+        let targetHandled = false;
 
-        // 1. Deliver directly to the originating frame (typically the Course content iframe)
+        // 1. Deliver directly to the originating frame (typically the Course content iframe).
+        // Require explicit `{ handled: true }` from content.js so another early-boot listener
+        // (e.g. module-walker-page.js) opening the channel does NOT prematurely stop retries.
         if (typeof frameId === 'number' && frameId >= 0) {
             try {
-                await browser.tabs.sendMessage(tabId, payload, { frameId });
-                targetDelivered = true;
+                const reply = await tabsApi.sendMessage(tabId, payload, { frameId });
+                if (reply?.handled === true) {
+                    targetHandled = true;
+                }
             } catch (e) { }
         }
 
-        // 2. Also broadcast to all frames on this exact tab so no sibling/child frame misses it
-        try {
-            await browser.tabs.sendMessage(tabId, payload);
-            if (typeof frameId !== 'number' || frameId < 0) {
-                targetDelivered = true;
-            }
-        } catch (e) { }
+        // 2. Also broadcast to all frames on this tab so any Adapt frame receives it
+        if (!targetHandled) {
+            try {
+                const reply = await tabsApi.sendMessage(tabId, payload);
+                if (reply?.handled === true) {
+                    targetHandled = true;
+                }
+            } catch (e) { }
+        }
 
-        if (targetDelivered || attempts >= maxAttempts) {
+        if (targetHandled || attempts >= maxAttempts) {
             return;
         }
-        setTimeout(tryDeliver, 700);
+        scheduleFn(tryDeliver, retryDelayMs);
     };
 
     tryDeliver();

@@ -216,14 +216,15 @@ const injectButtonsToQuestion = (question) => {
     let dispatchedSubQuestions = false;
     currentQuestions.forEach(q => {
         if (q.parentId === question.id && !q.items) {
-             q.questionElement?.dispatchEvent(new CustomEvent('meowcad-solve', { bubbles: true }));
+             q.questionElement?.dispatchEvent(new CustomEvent('meowcad-solve', { bubbles: true, composed: true }));
              dispatchedSubQuestions = true;
         }
     });
     
     // Fallback or main trigger
     if (!dispatchedSubQuestions) {
-        question.questionElement?.dispatchEvent(new CustomEvent('meowcad-solve', { bubbles: true }));
+        const eventTarget = question.questionElement || question.questionDiv;
+        eventTarget?.dispatchEvent(new CustomEvent('meowcad-solve', { bubbles: true, composed: true }));
     }
     solveBtn.innerHTML = 'Solved! ✓';
     solveBtn.style.background = '#10b981';
@@ -308,10 +309,21 @@ const injectButtonsToQuestion = (question) => {
   // Respect active Stealth Mode immediately on dynamic injection
   applyStealthToElement(actionsDiv);
 
-  if (question.questionElement) {
+  if (question.questionElement && question.questionElement !== question.questionDiv) {
     question.questionElement.after(actionsDiv);
   } else {
-    question.questionDiv.prepend(actionsDiv);
+    const innerAnchor =
+      deepHtmlSearch(
+        question.questionDiv,
+        '.mcq__body, .matching__body, .component__body, .component__header-container'
+      ) || null;
+    if (innerAnchor && typeof innerAnchor.after === 'function') {
+      innerAnchor.after(actionsDiv);
+    } else if (question.questionDiv?.shadowRoot) {
+      question.questionDiv.shadowRoot.prepend(actionsDiv);
+    } else {
+      question.questionDiv?.prepend(actionsDiv);
+    }
   }
 };
 

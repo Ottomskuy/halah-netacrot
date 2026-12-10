@@ -380,6 +380,21 @@ import { runAutoSolveAdvanceLoop, initSolveAllGlobalGuards, isSolveAllRunning } 
         }
     }
 
+    function hasActiveNativeDomComponent() {
+        const nativeComps = Array.isArray(window.netacadComponents) ? window.netacadComponents : [];
+        if (nativeComps.length === 0) return false;
+        for (const c of nativeComps) {
+            if (!c?._id) continue;
+            if (
+                deepHtmlSearch(document, `.${CSS.escape(c._id)}`) ||
+                deepHtmlSearch(document, `[modelid="${CSS.escape(c._id)}"]`)
+            ) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     function injectButtons() {
         if (!autoInjectEnabled) return;
 
@@ -387,7 +402,10 @@ import { runAutoSolveAdvanceLoop, initSolveAllGlobalGuards, isSolveAllRunning } 
         if (activeQuestions.length === 0) return;
 
         // SKIP IF NATIVE BUTTONS EXIST (Hybrid Light DOM + Shadow DOM check)
-        let nativeButtonsActive = document.querySelector('[id^="meowcad-actions-"]') !== null;
+        const globalNativeBtns = deepHtmlSearch(document, '[id^="meowcad-actions-"]', false, Infinity);
+        let nativeButtonsActive =
+            Array.isArray(globalNativeBtns) &&
+            globalNativeBtns.some(el => el && el.isConnected && !isOwnedByAnotherLoadedFrame(el));
 
         if (!nativeButtonsActive) {
             for (const item of activeQuestions) {
@@ -407,6 +425,11 @@ import { runAutoSolveAdvanceLoop, initSolveAllGlobalGuards, isSolveAllRunning } 
             activeQuestions.forEach(item => {
                 item.block.removeAttribute('data-meowcad-injected');
             });
+            return;
+        }
+
+        // Wait while components.json is actively loading OR matching Native components are still mounting
+        if (window.__meowcadComponentsLoading || hasActiveNativeDomComponent()) {
             return;
         }
 
@@ -654,23 +677,27 @@ import { runAutoSolveAdvanceLoop, initSolveAllGlobalGuards, isSolveAllRunning } 
         if (isSolveAllRunning()) return;
 
         // If components.json is actively loading or native components are present on this page,
-        // wait briefly for Native buttons (`[id^="meowcad-actions-"]`) before falling back to Visual AI
+        // wait for Native buttons (`[id^="meowcad-actions-"]`) before falling back to Visual AI
         const hasPendingNative = () =>
             !!window.__meowcadComponentsLoading ||
-            (Array.isArray(window.netacadComponents) && window.netacadComponents.length > 0);
+            hasActiveNativeDomComponent();
 
         if (hasPendingNative()) {
             const waitStart = Date.now();
-            while (Date.now() - waitStart < 700) {
+            while (Date.now() - waitStart < 2000) {
                 if (isSolveAllRunning()) return;
                 const nativeNow = deepHtmlSearch(document, '[id^="meowcad-actions-"]', false, Infinity);
                 if (Array.isArray(nativeNow) && nativeNow.some(el => el && el.isConnected && !isOwnedByAnotherLoadedFrame(el))) {
                     return;
                 }
-                if (!window.__meowcadComponentsLoading) break;
+                if (!window.__meowcadComponentsLoading && !hasActiveNativeDomComponent()) break;
                 await new Promise(resolve => setTimeout(resolve, 100));
             }
             if (isSolveAllRunning()) return;
+            const nativeAfterWait = deepHtmlSearch(document, '[id^="meowcad-actions-"]', false, Infinity);
+            if (Array.isArray(nativeAfterWait) && nativeAfterWait.some(el => el && el.isConnected && !isOwnedByAnotherLoadedFrame(el))) {
+                return;
+            }
         }
 
         runAutoSolveAdvanceLoop({
