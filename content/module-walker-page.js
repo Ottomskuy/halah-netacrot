@@ -1,35 +1,168 @@
-import { deepHtmlSearch, getRoot } from "./domHelper.js";
-import { onStealthModeChange } from "./stealth-manager.js";
-import { runAutoSolveAdvanceLoop, stopSolveAllLoop } from "./solve-all-engine.js";
+import { deepHtmlSearch } from "./domHelper.js";
+import { stopSolveAllLoop } from "./solve-all-engine.js";
+import {
+  closestAcrossShadow,
+  getComponentId,
+  getComponentMeta,
+  isComponentComplete,
+  isComponentOptional,
+  isForbiddenWalkerElement,
+  isElementVisible,
+  clickActiveTrickleButtons,
+  detectComponentTypeInfo,
+  handleComponent,
+  completeModuleQuizzes
+} from "./component-handlers.js";
+
+export { isForbiddenWalkerElement, isComponentComplete };
 
 const browser = chrome;
 
-const FORBIDDEN_WALKER_SELECTOR = [
-  'a.download-file',
-  'a[href$=".pka"]',
-  'a[href$=".pdf"]',
-  'a[target="_blank"]',
-  'button.assessmentResults__retry-btn',
-  '.js-assessment-retry-btn',
-  'button#reset',
-  '.btn__reset',
-  '.btn__show-answer',
-  '.btn__model-answer',
-  '#skip-question',
-  '#skip-all-question',
-  '.abs__skip-button',
-  '.abs__skip-all-button',
-  '.meowcad-actions',
-  '.meowcad-solve-btn'
+const WALKER_MSG_SOURCE = 'MEOWCAD_WALKER';
+const NON_COMPLETABLE_TAGS = new Set(['blank-view', 'quicknav-view', 'mentor-view']);
+const COMPONENT_QUERY_SELECTOR = [
+  '[sgpulse-type="component"]',
+  '.component',
+  'syntax-checker-view',
+  'storyline-view',
+  'tabs-view',
+  'accordion-view',
+  'flipcard-view',
+  'narrative-view',
+  'hotgraphic-view',
+  'reveal-view',
+  'stacklist-view',
+  'expose-view',
+  'media-view'
 ].join(', ');
 
-const NON_COMPLETABLE_TAGS = new Set(['blank-view', 'quicknav-view']);
+const PAGE_READY_TIMEOUT_MS = 4000;
+const XAPI_SETTLE_DELAY_MS = 900;
 
+let listenersRegistered = false;
 let initialized = false;
 let isPageWalking = false;
 let abortRequested = false;
 let activeWalkToken = 0;
 const processedWalkIds = new Set();
+
+function isCourseWorkerFrame() {
+  if (typeof window === 'undefined') return false;
+  if (window !== window.top) return true;
+  // Fallback for standalone Adapt page without outer Course Outline shell
+  return Boolean(document?.querySelector?.('app-root')) && !document?.querySelector?.('#course-outline');
+}
+
+function getSafeTargetOrigin() {
+  const origin = window.location?.origin;
+  return origin && origin !== 'null' ? origin : '*';
+}
+
+function isTrustedWalkerMessageEvent(event) {
+  const data = event?.data;
+  if (!data || data.source !== WALKER_MSG_SOURCE) return false;
+  const expectedOrigin = window.location?.origin;
+  if (expectedOrigin && expectedOrigin !== 'null' && event.origin && event.origin !== expectedOrigin) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Replies to top LMS shell via direct same-origin `window.top.postMessage` (primary)
+ * AND `chrome.runtime.sendMessage` relay (backup).
+ */
+function replyToTopShell(payload, preferredTarget = null) {
+  const envelope = {
+    source: WALKER_MSG_SOURCE,
+    ...payload
+  };
+  const targetOrigin = getSafeTargetOrigin();
+
+  // Primary: direct same-origin postMessage to top window (bypasses MV3 Service Worker)
+  const postTarget =
+    (preferredTarget && typeof preferredTarget.postMessage === 'function' && preferredTarget !== window)
+      ? preferredTarget
+      : (window.top && window.top !== window && typeof window.top.postMessage === 'function' ? window.top : null);
+
+  if (postTarget) {
+    try {
+      postTarget.postMessage(envelope, targetOrigin);
+    } catch (e) { }
+  }
+
+  // Backup: chrome.runtime relay through background.js to frameId 0
+  if (browser?.runtime?.id) {
+    try {
+      browser.runtime.sendMessage(envelope).catch?.(() => { });
+    } catch (e) { }
+  }
+}
+
+function handleIncomingShellCommand(req, sendResponse = null, eventSource = null) {
+  if (!req || typeof req !== 'object') return false;
+  const action = req.action || req.type;
+
+  if (action === 'PING_PAGE_WORKER') {
+    if (!isCourseWorkerFrame()) return false;
+    const pongPayload = {
+      type: 'PONG_PAGE_WORKER',
+      action: 'PONG_PAGE_WORKER',
+      ok: true,
+      ready: true,
+      pingId: req.pingId || '',
+      hasAppRoot: Boolean(document?.querySelector?.('app-root')),
+      url: window.location?.href || ''
+    };
+    console.log(
+      '[ModuleWalker]',
+      `[Page] PING_PAGE_WORKER -> PONG_PAGE_WORKER (pingId=${pongPayload.pingId}, hasAppRoot=${pongPayload.hasAppRoot})`
+    );
+    sendResponse?.(pongPayload);
+    replyToTopShell(pongPayload, eventSource);
+    return true;
+  }
+
+  if (action === 'WALK_CURRENT_PAGE') {
+    if (!isCourseWorkerFrame()) return false;
+    sendResponse?.({ ok: true, accepted: true });
+    walkCurrentPage(req);
+    return true;
+  }
+
+  if (action === 'STOP_MODULE_WALKER') {
+    stopPageWalker();
+    sendResponse?.({ ok: true });
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Registers both `window.addEventListener('message')` and `chrome.runtime.onMessage`
+ * immediately at module load so `PING_PAGE_WORKER` is answered even at `document_start`.
+ */
+function registerWalkerPageListeners() {
+  if (listenersRegistered || typeof window === 'undefined') return;
+  listenersRegistered = true;
+
+  // Primary direct same-origin postMessage listener (registered at top of module)
+  window.addEventListener('message', (event) => {
+    if (!isTrustedWalkerMessageEvent(event)) return;
+    handleIncomingShellCommand(event.data, null, event.source || null);
+  });
+
+  // Backup chrome.runtime listener
+  if (browser?.runtime?.id && browser.runtime.onMessage?.addListener) {
+    browser.runtime.onMessage.addListener((req, _sender, sendResponse) => {
+      handleIncomingShellCommand(req, sendResponse, null);
+    });
+  }
+}
+
+// Register immediately on module evaluation (before any DOM/walk logic runs)
+registerWalkerPageListeners();
 
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -47,401 +180,301 @@ const abortableSleep = async (ms, token) => {
   return !shouldAbort(token);
 };
 
-function closestAcrossShadow(el, selector) {
-  let current = el;
-  while (current) {
-    if (typeof current.closest === 'function') {
-      const match = current.closest(selector);
-      if (match) return match;
+function sendStageUpdate(walkId, shortLabel, stage) {
+  if (!stage) return;
+  console.log('[ModuleWalker]', `[${shortLabel || 'Page'}] ${stage}`);
+  if (!walkId) return;
+  replyToTopShell({
+    type: 'WALKER_STAGE_UPDATE',
+    action: 'WALKER_STAGE_UPDATE',
+    walkId,
+    shortLabel,
+    stage
+  });
+}
+
+function createWalkContext(token, walkId = '', shortLabel = '') {
+  let lastStage = '';
+  return {
+    token,
+    walkId,
+    shortLabel,
+    shouldAbort: () => shouldAbort(token),
+    abortableSleep: (ms) => abortableSleep(ms, token),
+    reportStage: (stage) => {
+      if (!stage || stage === lastStage || shouldAbort(token)) return;
+      lastStage = stage;
+      sendStageUpdate(walkId, shortLabel, stage);
     }
-    const root = current.getRootNode ? current.getRootNode() : null;
-    if (root && root.host) {
-      current = root.host;
-    } else {
-      break;
-    }
-  }
-  return null;
+  };
 }
 
 /**
- * Strict safety guard: never click download links (.pka / .pdf / target="_blank")
- * or quiz Reset / Retry / Show Answer buttons.
+ * Checks whether `<xapi-loader>` or any `"Checking for course progress"` alert is actually visible on screen.
  */
-export function isForbiddenWalkerElement(el) {
-  if (!el) return true;
-  if (el.matches?.(FORBIDDEN_WALKER_SELECTOR) || closestAcrossShadow(el, FORBIDDEN_WALKER_SELECTOR)) {
-    return true;
-  }
-
-  const tag = el.tagName?.toLowerCase() || '';
-  if (tag === 'a') {
-    const href = (el.getAttribute?.('href') || '').toLowerCase();
-    const target = (el.getAttribute?.('target') || '').toLowerCase();
-    if (target === '_blank' || href.endsWith('.pka') || href.endsWith('.pdf') || href.includes('.pka?') || href.includes('.pdf?')) {
+export function isCourseProgressLoaderVisible() {
+  // 1. Check `<xapi-loader>` explicitly (present in article-base-theme courses like Create Digital Content)
+  const xapiLoaders = deepHtmlSearch(document, 'xapi-loader', false, Infinity);
+  for (const loader of xapiLoaders) {
+    if (!loader || !loader.isConnected) continue;
+    const txt = (loader.textContent || '').trim();
+    if (txt.length > 0 && isElementVisible(loader)) {
       return true;
     }
   }
 
-  const text = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
-  if (/^(reset|retry|try\s*again|show\s*(correct\s*)?answer)$/i.test(text)) {
-    return true;
-  }
-
-  return false;
-}
-
-export function isComponentComplete(compEl) {
-  if (!compEl) return true;
-  if (compEl.classList?.contains('is-complete')) return true;
-
-  const innerComplete = deepHtmlSearch(compEl, '.component.is-complete, .component__inner.is-complete');
-  if (innerComplete) return true;
-
-  const parentBlock = closestAcrossShadow(compEl, '.block');
-  if (parentBlock?.classList?.contains('is-complete')) return true;
-
-  return false;
-}
-
-function safeClick(el) {
-  if (!el || !el.isConnected || isForbiddenWalkerElement(el)) return false;
-  if (el.disabled || el.getAttribute?.('aria-disabled') === 'true' || el.classList?.contains('is-disabled')) {
-    return false;
-  }
-
-  try {
-    if (typeof el.scrollIntoView === 'function') {
-      el.scrollIntoView({ behavior: 'auto', block: 'center' });
-    }
-  } catch (e) { }
-
-  if (typeof el.click === 'function') {
-    el.click();
-  } else {
-    el.dispatchEvent(
-      new MouseEvent('click', { bubbles: true, cancelable: true, composed: true, view: window })
-    );
-  }
-  return true;
-}
-
-function isProgressCheckAlertVisible() {
+  // 2. Check generic progress alerts / sgpulse-loader
   const alerts = deepHtmlSearch(document, '[role="alert"], .loading-message, sgpulse-loader', false, Infinity);
   for (const el of alerts) {
     const txt = (el?.textContent || '').trim();
-    if (/checking\s+for\s+course\s+progress/i.test(txt)) {
-      try {
-        const style = window.getComputedStyle ? window.getComputedStyle(el) : null;
-        if (!style || (style.display !== 'none' && style.visibility !== 'hidden')) {
-          return true;
-        }
-      } catch (e) {
-        return true;
-      }
+    if (/checking\s+for\s+course\s+progress/i.test(txt) && isElementVisible(el)) {
+      return true;
     }
   }
   return false;
 }
 
 /**
- * Waits until `<page-view>` is mounted with content blocks and any initial progress alert clears.
+ * Waits until `<page-view>` is mounted with content blocks AND `<xapi-loader>` / progress alert clears (max 4s).
  */
-async function waitForPageReady(token) {
+async function waitForPageReady(token, ctx) {
+  ctx?.reportStage?.('Waiting page...');
   const start = Date.now();
-  while (Date.now() - start < 5000) {
+  while (Date.now() - start < PAGE_READY_TIMEOUT_MS) {
     if (shouldAbort(token)) return null;
     const pageView = deepHtmlSearch(document, 'page-view');
     const hasContent = pageView && (
       deepHtmlSearch(pageView, 'block-view') ||
       deepHtmlSearch(pageView, '.component')
     );
-    if (hasContent && !isProgressCheckAlertVisible()) {
+    if (hasContent && !isCourseProgressLoaderVisible()) {
+      console.log('[ModuleWalker]', `[Page] Ready in ${Date.now() - start}ms`);
       return pageView;
     }
-    await sleep(180);
+    await sleep(160);
   }
-  return deepHtmlSearch(document, 'page-view');
+  const fallbackPageView = deepHtmlSearch(document, 'page-view');
+  console.warn(
+    '[ModuleWalker]',
+    `[Page] waitForPageReady hit ${PAGE_READY_TIMEOUT_MS}ms cap (pageView=${!!fallbackPageView}, loaderVisible=${isCourseProgressLoaderVisible()})`
+  );
+  return fallbackPageView;
 }
 
 /**
- * Step A: Natural step-scroll across `document.documentElement` to trigger Adapt `inview` completion.
+ * Resolves the active scrollable container inside the Course content iframe.
+ * Prefers `document.scrollingElement` / `document.documentElement` / `document.body`,
+ * falling back to an inner scrollable wrapper if the document root is fixed-height.
  */
-async function performNaturalStepScroll(pageView, token) {
-  const docEl = document.documentElement;
-  const viewH = window.innerHeight || 700;
+export function getActiveScrollContainer(pageView) {
+  const docCandidates = [
+    document.scrollingElement,
+    document.documentElement,
+    document.body
+  ].filter(Boolean);
+
+  for (const el of docCandidates) {
+    const sH = el.scrollHeight || 0;
+    const cH = el.clientHeight || window.innerHeight || 0;
+    if (sH > cH + 5) {
+      return el;
+    }
+  }
+
+  // Check inner scrollable containers (e.g. `#wrapper`, `.page`, `page-view`, `app-root`)
+  const innerCandidates = [
+    pageView,
+    document.querySelector('#wrapper'),
+    document.querySelector('.page'),
+    document.querySelector('app-root')
+  ].filter(Boolean);
+
+  for (const el of innerCandidates) {
+    const sH = el.scrollHeight || 0;
+    const cH = el.clientHeight || 0;
+    if (sH <= cH + 5) continue;
+    try {
+      const style = window.getComputedStyle ? window.getComputedStyle(el) : null;
+      if (!style || /(auto|scroll|overlay)/i.test(style.overflowY || '')) {
+        return el;
+      }
+    } catch (e) {
+      return el;
+    }
+  }
+
+  return document.scrollingElement || document.documentElement || document.body || pageView || null;
+}
+
+/**
+ * Step A: Natural step-scroll across the active scrollable container while unlocking any `.trickle__btn`.
+ */
+export async function performNaturalStepScroll(pageView, ctx) {
+  ctx?.reportStage?.('Scrolling...');
+  const container = getActiveScrollContainer(pageView);
+  const isDocRoot =
+    container === document.scrollingElement ||
+    container === document.documentElement ||
+    container === document.body;
+
+  const viewH = (isDocRoot ? window.innerHeight : container?.clientHeight) || container?.clientHeight || window.innerHeight || 700;
   const stepPx = Math.max(200, Math.floor(viewH * 0.6));
 
-  if (docEl) {
-    const totalHeight = Math.max(docEl.scrollHeight || 0, document.body?.scrollHeight || 0);
-    let y = 0;
+  const getTotalHeight = () => {
+    if (!container) return 0;
+    if (isDocRoot) {
+      return Math.max(
+        container.scrollHeight || 0,
+        document.documentElement?.scrollHeight || 0,
+        document.body?.scrollHeight || 0
+      );
+    }
+    return container.scrollHeight || 0;
+  };
 
-    while (y <= totalHeight) {
-      if (shouldAbort(token)) return;
-      try {
-        docEl.scrollTop = y;
+  const applyScrollPosition = (scrollY) => {
+    try {
+      if (container) container.scrollTop = scrollY;
+      if (isDocRoot) {
+        if (document.documentElement) document.documentElement.scrollTop = scrollY;
+        if (document.body) document.body.scrollTop = scrollY;
         if (typeof window.scrollTo === 'function') {
-          window.scrollTo(0, y);
+          window.scrollTo(0, scrollY);
         }
-      } catch (e) { }
-      if (!(await abortableSleep(260, token))) return;
+      }
+      window.dispatchEvent?.(new Event('scroll'));
+      if (container && !isDocRoot) {
+        container.dispatchEvent?.(new Event('scroll'));
+      }
+    } catch (e) { }
+  };
+
+  if (container) {
+    const initialTotal = getTotalHeight();
+    console.log(
+      '[ModuleWalker]',
+      `[Scroll] Container=${container.tagName || 'unknown'} totalHeight=${initialTotal}px viewH=${viewH}px step=${stepPx}px`
+    );
+
+    let y = 0;
+    let safetySteps = 0;
+    const maxSteps = 120;
+
+    while (safetySteps < maxSteps) {
+      if (ctx.shouldAbort()) return;
+      safetySteps++;
+
+      const totalHeight = getTotalHeight();
+      const maxScrollTop = Math.max(0, totalHeight - viewH);
+      const scrollY = Math.min(y, maxScrollTop);
+
+      applyScrollPosition(scrollY);
+
+      await clickActiveTrickleButtons(pageView, ctx);
+      if (ctx.shouldAbort()) return;
+
+      if (!(await ctx.abortableSleep(220))) return;
+
+      const updatedHeight = getTotalHeight();
+      const updatedMaxScrollTop = Math.max(0, updatedHeight - viewH);
+      if (scrollY >= updatedMaxScrollTop) {
+        // Ensure bottom edge is reached cleanly once
+        if (updatedHeight > scrollY) {
+          applyScrollPosition(updatedHeight);
+        }
+        break;
+      }
       y += stepPx;
     }
 
-    // Ensure bottom is reached
-    try {
-      docEl.scrollTop = totalHeight;
-      if (typeof window.scrollTo === 'function') {
-        window.scrollTo(0, totalHeight);
-      }
-    } catch (e) { }
-    await abortableSleep(280, token);
+    console.log('[ModuleWalker]', `[Scroll] Completed in ${safetySteps} step(s), finalScrollTop=${container.scrollTop}`);
+    await ctx.abortableSleep(220);
   }
 
-  // Also explicitly bring any still-incomplete block/component into view
-  if (pageView && !shouldAbort(token)) {
+  // Explicitly bring any still-incomplete blocks/components into view
+  if (pageView && !ctx.shouldAbort()) {
     const incompleteBlocks = deepHtmlSearch(pageView, '.block:not(.is-complete), .component:not(.is-complete)', false, Infinity);
     for (const el of incompleteBlocks) {
-      if (shouldAbort(token)) return;
+      if (ctx.shouldAbort()) return;
       try {
         el.scrollIntoView?.({ behavior: 'auto', block: 'center' });
       } catch (e) { }
-      await abortableSleep(120, token);
+      await ctx.abortableSleep(110);
     }
   }
 }
 
 /**
- * Completes Tabs (`<tabs-view>`) by clicking every tab not yet `.is-visited`.
+ * Collects unique, active completable components inside `pageView` (deduplicating host vs `.component` inner).
  */
-async function completeTabsComponent(comp, token) {
-  const tabBtns = deepHtmlSearch(
-    comp,
-    'button.tabs__nav-item-btn, button.js-tabs-nav-item-btn-click, [role="tab"]',
-    false,
-    Infinity
-  );
-  for (const tabBtn of tabBtns) {
-    if (shouldAbort(token) || isComponentComplete(comp)) break;
-    if (tabBtn.classList?.contains('is-visited')) continue;
-    safeClick(tabBtn);
-    await abortableSleep(200, token);
-  }
-}
+function collectUniqueComponents(pageView) {
+  if (!pageView) return [];
+  const raw = deepHtmlSearch(pageView, COMPONENT_QUERY_SELECTOR, false, Infinity);
+  const hostSelector =
+    '[sgpulse-type="component"], syntax-checker-view, storyline-view, tabs-view, accordion-view, flipcard-view, narrative-view, hotgraphic-view, reveal-view, stacklist-view, expose-view, media-view';
+  const byId = new Map();
+  const anonymous = [];
 
-/**
- * Completes generic Adapt interactive widgets (Accordion, Flipcard, Hotgraphic, Narrative, Reveal).
- */
-async function completeGenericInteractive(comp, token) {
-  // Accordion
-  const accBtns = deepHtmlSearch(comp, '.accordion__item-btn, .accordion-item-title', false, Infinity);
-  for (const btn of accBtns) {
-    if (shouldAbort(token) || isComponentComplete(comp)) return;
-    if (btn.classList?.contains('is-visited')) continue;
-    safeClick(btn);
-    await abortableSleep(200, token);
-  }
-
-  // Flipcard
-  const flipItems = deepHtmlSearch(comp, '.flipcard__item, .flipcard__item-front', false, Infinity);
-  for (const item of flipItems) {
-    if (shouldAbort(token) || isComponentComplete(comp)) return;
-    if (item.classList?.contains('is-visited')) continue;
-    safeClick(item);
-    await abortableSleep(200, token);
-  }
-
-  // Hotgraphic
-  const pins = deepHtmlSearch(comp, '.hotgraphic__pin, .hotgraphic__pin-btn', false, Infinity);
-  for (const pin of pins) {
-    if (shouldAbort(token) || isComponentComplete(comp)) return;
-    if (pin.classList?.contains('is-visited')) continue;
-    safeClick(pin);
-    await abortableSleep(240, token);
-    const closeBtn = deepHtmlSearch(document, '.notify__close-btn, .hotgraphic-popup__close, .js-notify-close-btn');
-    if (closeBtn) {
-      safeClick(closeBtn);
-      await abortableSleep(180, token);
-    }
-  }
-
-  // Narrative
-  const narrativeRight = deepHtmlSearch(comp, '.narrative__controls-right, .narrative__controls--right');
-  if (narrativeRight && !isComponentComplete(comp)) {
-    for (let step = 0; step < 20; step++) {
-      if (shouldAbort(token) || isComponentComplete(comp)) return;
-      if (narrativeRight.disabled || narrativeRight.classList?.contains('is-disabled')) break;
-      safeClick(narrativeRight);
-      await abortableSleep(220, token);
-    }
-  }
-
-  // Reveal
-  const revealBtns = deepHtmlSearch(comp, '.reveal__widget-button, .reveal-widget-control', false, Infinity);
-  for (const btn of revealBtns) {
-    if (shouldAbort(token) || isComponentComplete(comp)) return;
-    safeClick(btn);
-    await abortableSleep(220, token);
-  }
-}
-
-/**
- * Completes Syntax Checker (`<syntax-checker-view>`) by clicking `button#showall` (never `#reset`).
- */
-async function completeSyntaxChecker(comp, token) {
-  if (isComponentComplete(comp)) return;
-  const showAllBtn = deepHtmlSearch(comp, 'activity-buttons button#showall, button#showall');
-  if (showAllBtn && !isForbiddenWalkerElement(showAllBtn)) {
-    safeClick(showAllBtn);
-    await abortableSleep(350, token);
-  }
-}
-
-/**
- * Completes Video (`<media-view>`) if not already `.is-complete` after scroll.
- */
-async function completeVideoComponent(comp, token) {
-  if (isComponentComplete(comp)) return;
-
-  const startTime = Date.now();
-  const playBtn = deepHtmlSearch(comp, 'button.vjs-big-play-button');
-  if (playBtn) {
-    safeClick(playBtn);
-    await abortableSleep(250, token);
-  }
-
-  let video = deepHtmlSearch(comp, 'video');
-  while (!video && Date.now() - startTime < 2000) {
-    if (shouldAbort(token) || isComponentComplete(comp)) return;
-    await sleep(150);
-    video = deepHtmlSearch(comp, 'video');
-  }
-
-  if (video) {
-    try {
-      video.muted = true;
-      if (typeof video.play === 'function') {
-        await Promise.resolve(video.play()).catch(() => { });
-      }
-      // Wait briefly for finite duration metadata
-      const metaStart = Date.now();
-      while ((!Number.isFinite(video.duration) || video.duration <= 0) && Date.now() - metaStart < 1200) {
-        if (shouldAbort(token) || isComponentComplete(comp)) return;
-        await sleep(120);
-      }
-      if (Number.isFinite(video.duration) && video.duration > 0) {
-        video.currentTime = Math.max(0, video.duration - 0.5);
-      }
-      video.dispatchEvent?.(new Event('timeupdate', { bubbles: true }));
-      video.dispatchEvent?.(new Event('ended', { bubbles: true }));
-    } catch (e) { }
-  }
-
-  while (!isComponentComplete(comp) && Date.now() - startTime < 4000) {
-    if (shouldAbort(token)) return;
-    await sleep(200);
-  }
-}
-
-/**
- * Completes Check Your Understanding & Module Quiz inside a material module
- * using `runAutoSolveAdvanceLoop({ managedByWalker: true })`.
- */
-async function completeModuleQuizzes(pageView, token) {
-  // Check for incomplete assessment articles or quiz components
-  const quizHosts = deepHtmlSearch(
-    pageView,
-    'article-view.abs, mcq-view, matching-view, object-matching-view, association-view, ordering-view, adaptive-start-screen-view',
-    false,
-    Infinity
-  );
-  if (quizHosts.length === 0) return;
-
-  // Skip if all assessment results are already complete
-  const resultsViews = deepHtmlSearch(pageView, 'assessmentresults-view', false, Infinity);
-  const allQuizzesComplete = quizHosts.every(host => {
-    if (host.tagName?.toLowerCase() === 'adaptive-start-screen-view') {
-      const parentArticle = closestAcrossShadow(host, 'article-view, .article');
-      return parentArticle ? isComponentComplete(parentArticle) : false;
-    }
-    return isComponentComplete(host);
-  });
-  if (allQuizzesComplete && resultsViews.every(isComponentComplete)) return;
-
-  // Click Start button on `<adaptive-start-screen-view>` ONLY for incomplete in-module quizzes (never Exam)
-  const startScreens = deepHtmlSearch(pageView, 'adaptive-start-screen-view', false, Infinity);
-  for (const screen of startScreens) {
-    if (shouldAbort(token)) return;
-    const parentArticle = closestAcrossShadow(screen, 'article-view, .article');
-    if (parentArticle && isComponentComplete(parentArticle)) continue;
-
-    const startBtn = deepHtmlSearch(screen, 'div.start-button.start[role="button"], .start-button.start');
-    if (startBtn && startBtn.isConnected) {
-      safeClick(startBtn);
-      await abortableSleep(900, token);
-    }
-  }
-
-  if (shouldAbort(token)) return;
-
-  // Wait up to 2.5s for ui-manager / visual-extractor to inject Solve buttons
-  const waitStart = Date.now();
-  let nativeBtns = [];
-  let visualBtns = [];
-  while (Date.now() - waitStart < 2500) {
-    if (shouldAbort(token)) return;
-    nativeBtns = deepHtmlSearch(document, '[id^="meowcad-actions-"] button[data-meowcad-role="solve"]', false, Infinity);
-    visualBtns = deepHtmlSearch(document, '.visual-extractor-actions button[data-meowcad-role="solve"]', false, Infinity);
-    if (nativeBtns.length > 0 || visualBtns.length > 0) break;
-    await sleep(180);
-  }
-
-  if (shouldAbort(token)) return;
-
-  if (nativeBtns.length > 0) {
-    await runAutoSolveAdvanceLoop({
-      buttonSelector: '[id^="meowcad-actions-"] button[data-meowcad-role="solve"]',
-      isAiModeResolver: async () => {
-        try {
-          const res = await browser.storage.local.get(['aiModeEnabled']);
-          return !!res?.aiModeEnabled;
-        } catch (e) {
-          return false;
-        }
-      },
-      skipIfNativePresent: false,
-      managedByWalker: true
-    });
-  } else if (visualBtns.length > 0) {
-    await runAutoSolveAdvanceLoop({
-      buttonSelector: '.visual-extractor-actions button[data-meowcad-role="solve"]',
-      isAiModeResolver: async () => true,
-      skipIfNativePresent: true,
-      managedByWalker: true
-    });
-  }
-}
-
-function countRemainingIncompleteComponents(pageView) {
-  if (!pageView) return 0;
-  const comps = deepHtmlSearch(pageView, '.component, [sgpulse-type="component"]', false, Infinity);
-  const seen = new Set();
-  let remaining = 0;
-
-  for (const el of comps) {
-    const tag = el.tagName?.toLowerCase() || '';
+  for (const el of raw) {
+    if (!el || !el.isConnected) continue;
+    const tag = (el.tagName || '').toLowerCase();
     if (NON_COMPLETABLE_TAGS.has(tag)) continue;
 
-    // Deduplicate host vs inner `.component` wrapper
-    const idKey = el.getAttribute?.('modelid') || el.getAttribute?.('data-socialgoodpulse-id') || el;
-    if (seen.has(idKey)) continue;
-    seen.add(idKey);
+    // Skip empty inactive placeholder custom elements (e.g. hidden 0-child accordion-view in Create Digital Content)
+    const isCustomHost = tag.includes('-');
+    if (isCustomHost && !el.shadowRoot && (!el.children || el.children.length === 0) && !(el.textContent || '').trim()) {
+      continue;
+    }
 
-    if (!isComponentComplete(el)) {
-      remaining++;
+    // If this is an inner `.component` element inside a custom element host, skip it to avoid duplicates
+    if (!isCustomHost && el.parentElement) {
+      const parentHost = closestAcrossShadow(el.parentElement, hostSelector);
+      if (parentHost && parentHost !== el) {
+        continue;
+      }
+    }
+
+    const id = getComponentId(el);
+    if (id) {
+      const existing = byId.get(id);
+      // Prefer custom element host (`*-view`) over inner `<div class="component">`
+      if (!existing || (isCustomHost && !(existing.tagName || '').includes('-'))) {
+        byId.set(id, el);
+      }
+    } else {
+      anonymous.push(el);
     }
   }
-  return remaining;
+
+  return [...byId.values(), ...anonymous];
+}
+
+/**
+ * Unknown Component Radar: collects any remaining mandatory incomplete components for diagnostics.
+ */
+export function collectUnresolvedComponents(pageView, manualRequiredIds = new Set()) {
+  const comps = collectUniqueComponents(pageView);
+  const unresolved = [];
+
+  for (const el of comps) {
+    const meta = getComponentMeta(el);
+    if (isComponentOptional(el, meta)) continue;
+    if (isComponentComplete(el)) continue;
+
+    const modelId = getComponentId(el);
+    const { kind, typeName } = detectComponentTypeInfo(el, meta);
+
+    unresolved.push({
+      tagName: (el.tagName || '').toLowerCase(),
+      modelId: modelId || null,
+      metaType: meta?._component || typeName || null,
+      completionRule: meta?._setCompletionOn || null,
+      handlerKind: kind,
+      manualRequired: !!(modelId && manualRequiredIds.has(modelId))
+    });
+  }
+
+  return unresolved;
 }
 
 export function stopPageWalker() {
@@ -454,21 +487,11 @@ export function stopPageWalker() {
 /**
  * Walks the current Adapt `<page-view>` inside the Course content iframe and sends PAGE_WALK_DONE.
  */
-export async function walkCurrentPage({ walkId, isMaterialModule = true } = {}) {
+export async function walkCurrentPage({ walkId, chapterTitle = '', shortLabel = '', isMaterialModule = true } = {}) {
   // Never run inside outer React shell without `<app-root>`
-  let appRoot = document.querySelector('app-root');
-  if (!appRoot && window === window.top) return null;
+  if (!isCourseWorkerFrame()) return null;
 
-  if (!appRoot) {
-    const start = Date.now();
-    while (!appRoot && Date.now() - start < 2000) {
-      await sleep(150);
-      appRoot = document.querySelector('app-root');
-    }
-    if (!appRoot) return null;
-  }
-
-  // Deduplicate resent walkId pings
+  // Deduplicate synchronously BEFORE any await so dual transport (postMessage + runtime) never double-runs
   if (walkId && processedWalkIds.has(walkId)) {
     return null;
   }
@@ -476,23 +499,40 @@ export async function walkCurrentPage({ walkId, isMaterialModule = true } = {}) 
     processedWalkIds.add(walkId);
   }
 
+  const label = shortLabel || chapterTitle || 'Page';
+
   const sendDone = (payload) => {
-    if (!browser?.runtime?.id) return;
-    try {
-      browser.runtime.sendMessage({
-        type: 'PAGE_WALK_DONE',
-        action: 'PAGE_WALK_DONE',
-        walkId,
-        ...payload
-      }).catch?.(() => { });
-    } catch (e) { }
+    console.log('[ModuleWalker]', `[${label}] Sending PAGE_WALK_DONE:`, payload);
+    replyToTopShell({
+      type: 'PAGE_WALK_DONE',
+      action: 'PAGE_WALK_DONE',
+      walkId,
+      ...payload
+    });
   };
 
-  // Extra guard: never run on standalone Checkpoint / Final Exams
+  let appRoot = document.querySelector('app-root');
+  if (!appRoot) {
+    const start = Date.now();
+    while (!appRoot && Date.now() - start < 3500) {
+      await sleep(140);
+      appRoot = document.querySelector('app-root');
+    }
+    if (!appRoot) {
+      console.warn('[ModuleWalker]', '[Page] <app-root> did not mount in iframe within 3.5s');
+      const res = { allComplete: false, remainingCount: 1, unresolvedComponents: [], aborted: false, error: 'app-root-not-found' };
+      sendDone(res);
+      return res;
+    }
+  }
+
+  console.log('[ModuleWalker]', `[${label}] walkCurrentPage started (walkId=${walkId || 'manual'})`);
+
+  // Extra guard: never run on standalone Checkpoint / Final Exams / Assessments
   const focusRegion = document.querySelector('span#foucs_content[aria-label]');
   const focusLabel = focusRegion?.getAttribute?.('aria-label') || '';
-  if (!isMaterialModule || /\b(checkpoint\s*exam|final\s*exam)\b/i.test(focusLabel)) {
-    const res = { allComplete: false, remainingCount: 0, aborted: true };
+  if (!isMaterialModule || /\b(checkpoint\s*exam|final\s*exam|final\s*assessment)\b/i.test(focusLabel)) {
+    const res = { allComplete: false, remainingCount: 0, unresolvedComponents: [], aborted: true };
     sendDone(res);
     return res;
   }
@@ -500,90 +540,120 @@ export async function walkCurrentPage({ walkId, isMaterialModule = true } = {}) 
   const token = ++activeWalkToken;
   isPageWalking = true;
   abortRequested = false;
+  const ctx = createWalkContext(token, walkId, label);
+  const manualRequiredIds = new Set();
+
+  const runComponentPass = async (pageView, isVerificationPass = false) => {
+    await clickActiveTrickleButtons(pageView, ctx);
+    if (ctx.shouldAbort()) return;
+
+    const components = collectUniqueComponents(pageView);
+    console.log(
+      '[ModuleWalker]',
+      `[${label}] Component pass (${isVerificationPass ? 'verify' : 'primary'}): ${components.length} unique component(s)`
+    );
+    let hasIncompleteQuiz = false;
+
+    for (const comp of components) {
+      if (ctx.shouldAbort()) return;
+      if (isComponentComplete(comp)) continue;
+
+      const compId = getComponentId(comp);
+      if (isVerificationPass && compId && manualRequiredIds.has(compId)) {
+        continue;
+      }
+
+      const meta = getComponentMeta(comp);
+      const { kind } = detectComponentTypeInfo(comp, meta);
+
+      if (kind === 'quiz') {
+        hasIncompleteQuiz = true;
+        continue;
+      }
+
+      if (kind === 'unknown') {
+        // Bring unknown component into view in case it completes on `inview`
+        try {
+          comp.scrollIntoView?.({ behavior: 'auto', block: 'center' });
+        } catch (e) { }
+        await ctx.abortableSleep(140);
+        continue;
+      }
+
+      const outcome = await handleComponent(comp, ctx);
+      if (outcome.manualRequired && compId) {
+        manualRequiredIds.add(compId);
+      }
+    }
+
+    if (hasIncompleteQuiz && !ctx.shouldAbort()) {
+      await completeModuleQuizzes(pageView, ctx);
+    }
+  };
 
   try {
-    const pageView = await waitForPageReady(token);
+    const pageView = await waitForPageReady(token, ctx);
     if (shouldAbort(token)) {
-      const res = { allComplete: false, remainingCount: 0, aborted: true };
+      const res = { allComplete: false, remainingCount: 0, unresolvedComponents: [], aborted: true };
       sendDone(res);
       return res;
     }
 
     if (!pageView) {
-      const res = { allComplete: false, remainingCount: 1, aborted: false };
+      const res = { allComplete: false, remainingCount: 1, unresolvedComponents: [], aborted: false };
       sendDone(res);
       return res;
     }
 
-    // Step A: Natural step-scroll across documentElement (triggers Adapt inview)
-    await performNaturalStepScroll(pageView, token);
+    // Step A: Natural step-scroll + Trickle unlock
+    await performNaturalStepScroll(pageView, ctx);
     if (shouldAbort(token)) {
-      const res = { allComplete: false, remainingCount: 0, aborted: true };
+      const res = { allComplete: false, remainingCount: 0, unresolvedComponents: [], aborted: true };
       sendDone(res);
       return res;
     }
 
-    // Step B: Complete interactive widgets, syntax checkers, videos, and in-module quizzes
-    const tabsList = deepHtmlSearch(pageView, 'tabs-view, .component.tabs', false, Infinity);
-    for (const tabs of tabsList) {
-      if (shouldAbort(token)) break;
-      if (!isComponentComplete(tabs)) {
-        await completeTabsComponent(tabs, token);
-      }
+    // Step B: Primary component & quiz pass
+    await runComponentPass(pageView, false);
+    if (shouldAbort(token)) {
+      const res = { allComplete: false, remainingCount: 0, unresolvedComponents: [], aborted: true };
+      sendDone(res);
+      return res;
     }
 
-    const genericInteractiveList = deepHtmlSearch(
-      pageView,
-      'accordion-view, .component.accordion, flipcard-view, .component.flipcard, hotgraphic-view, .component.hotgraphic, narrative-view, .component.narrative, reveal-view, .component.reveal',
-      false,
-      Infinity
-    );
-    for (const widget of genericInteractiveList) {
-      if (shouldAbort(token)) break;
-      if (!isComponentComplete(widget)) {
-        await completeGenericInteractive(widget, token);
-      }
-    }
-
-    const syntaxList = deepHtmlSearch(pageView, 'syntax-checker-view, .component.syntax-checker', false, Infinity);
-    for (const sc of syntaxList) {
-      if (shouldAbort(token)) break;
-      if (!isComponentComplete(sc)) {
-        await completeSyntaxChecker(sc, token);
-      }
-    }
-
-    const mediaList = deepHtmlSearch(pageView, 'media-view, .component.media', false, Infinity);
-    for (const media of mediaList) {
-      if (shouldAbort(token)) break;
-      if (!isComponentComplete(media)) {
-        await completeVideoComponent(media, token);
-      }
-    }
-
-    if (!shouldAbort(token)) {
-      await completeModuleQuizzes(pageView, token);
+    // Step B2: Single brief verification pass if non-manual components remain incomplete
+    const midUnresolved = collectUnresolvedComponents(pageView, manualRequiredIds)
+      .filter(item => !item.manualRequired && item.handlerKind !== 'unknown');
+    if (midUnresolved.length > 0 && !shouldAbort(token)) {
+      await ctx.abortableSleep(250);
+      await runComponentPass(pageView, true);
     }
 
     if (shouldAbort(token)) {
-      const res = { allComplete: false, remainingCount: 0, aborted: true };
+      const res = { allComplete: false, remainingCount: 0, unresolvedComponents: [], aborted: true };
       sendDone(res);
       return res;
     }
 
-    // Step C: Wait ~800ms for xAPI to record `.is-complete`, then report back
-    await abortableSleep(800, token);
-    const remainingCount = countRemainingIncompleteComponents(pageView);
+    // Step C: Allow ~900ms for xAPI `activities/state` sync, then run Unknown Component Radar
+    ctx.reportStage('Syncing...');
+    await abortableSleep(XAPI_SETTLE_DELAY_MS, token);
+    const unresolvedComponents = collectUnresolvedComponents(pageView, manualRequiredIds);
+    if (unresolvedComponents.length > 0) {
+      console.warn('[NetAcad Pokoe Jos][Walker Radar] Unresolved components:', unresolvedComponents);
+    }
+
     const result = {
-      allComplete: remainingCount === 0,
-      remainingCount,
+      allComplete: unresolvedComponents.length === 0,
+      remainingCount: unresolvedComponents.length,
+      unresolvedComponents,
       aborted: shouldAbort(token)
     };
     sendDone(result);
     return result;
   } catch (err) {
-    console.error('NetAcad Pokoe Jos: Page Walker error', err);
-    const res = { allComplete: false, remainingCount: 1, aborted: false, error: err?.message };
+    console.error('[ModuleWalker] Page Walker error:', err);
+    const res = { allComplete: false, remainingCount: 1, unresolvedComponents: [], aborted: false, error: err?.message };
     sendDone(res);
     return res;
   } finally {
@@ -594,8 +664,37 @@ export async function walkCurrentPage({ walkId, isMaterialModule = true } = {}) 
 }
 
 export function initModuleWalkerPage() {
+  // Ensure message listeners are registered (idempotent if already registered at module load)
+  registerWalkerPageListeners();
+
   if (initialized) return;
   initialized = true;
+
+  if (browser?.runtime?.id && browser.storage?.onChanged?.addListener) {
+    browser.storage.onChanged.addListener((changes, areaName) => {
+      if (areaName !== 'local') return;
+
+      if (
+        Object.prototype.hasOwnProperty.call(changes, 'isWalkingModule') &&
+        changes.isWalkingModule.newValue === false &&
+        isPageWalking
+      ) {
+        stopPageWalker();
+      }
+
+      // Only abort when Stealth Mode is toggled ON (false -> true) WHILE walking;
+      // pre-existing stealthMode=true from before Start must NOT abort the worker.
+      if (
+        Object.prototype.hasOwnProperty.call(changes, 'stealthMode') &&
+        changes.stealthMode.newValue === true &&
+        changes.stealthMode.oldValue !== true &&
+        isPageWalking
+      ) {
+        console.log('[ModuleWalker]', '[Page] Stealth Mode enabled during walk (Alt + H) -> stopping silently.');
+        stopPageWalker();
+      }
+    });
+  }
 
   // Emergency shortcut: Escape inside iframe stops both page worker and shell orchestrator
   window.addEventListener('keydown', (e) => {
@@ -603,43 +702,14 @@ export function initModuleWalkerPage() {
       stopPageWalker();
       if (browser?.runtime?.id) {
         browser.storage.local.set({ isWalkingModule: false, walkerStatus: '' });
-        browser.runtime.sendMessage({
-          type: 'STOP_MODULE_WALKER',
-          action: 'STOP_MODULE_WALKER',
-          reason: 'Module Walker stopped (Escape).'
-        }).catch?.(() => { });
       }
+      replyToTopShell({
+        type: 'STOP_MODULE_WALKER',
+        action: 'STOP_MODULE_WALKER',
+        reason: 'Module Walker stopped (Escape).'
+      });
     }
   }, true);
-
-  // Activating Stealth Mode (Alt + H) immediately stops worker silently
-  onStealthModeChange((enabled) => {
-    if (enabled && isPageWalking) {
-      stopPageWalker();
-    }
-  });
-
-  if (browser?.runtime?.id) {
-    browser.runtime.onMessage.addListener((req) => {
-      const action = req?.action || req?.type;
-      if (action === 'WALK_CURRENT_PAGE') {
-        walkCurrentPage(req);
-      } else if (action === 'STOP_MODULE_WALKER') {
-        stopPageWalker();
-      }
-    });
-
-    browser.storage.onChanged.addListener((changes, areaName) => {
-      if (
-        areaName === 'local' &&
-        Object.prototype.hasOwnProperty.call(changes, 'isWalkingModule') &&
-        changes.isWalkingModule.newValue === false &&
-        isPageWalking
-      ) {
-        stopPageWalker();
-      }
-    });
-  }
 
   window.addEventListener('beforeunload', () => {
     if (isPageWalking) {

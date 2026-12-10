@@ -4,9 +4,12 @@ import "./visual-extractor.js";
 
 let isSuspendRunning = false;
 const components = [];
+const componentMeta = new Map();
 let questions = [];
 window.netacadNativeQuestions = questions;
 window.netacadComponents = components;
+window.netacadComponentMeta = componentMeta;
+window.__meowcadComponentsLoading = false;
 const componentUrls = [];
 let updateUIFilter = null;
 
@@ -29,13 +32,39 @@ const processedOpenTextButtons = new WeakSet();
 const processedTableOptions = new WeakSet();
 const processedFillBlankOptions = new WeakSet();
 
-browser.runtime.onMessage.addListener(async (request) => {
-  if (request?.componentsUrl && typeof request.componentsUrl === 'string' && !componentUrls.includes(request.componentsUrl)) {
-    componentUrls.push(request.componentsUrl);
-    await setComponents(request.componentsUrl);
+const handleComponentsUrl = async (url) => {
+  if (!url || typeof url !== 'string' || componentUrls.includes(url)) return;
+  componentUrls.push(url);
+  window.__meowcadComponentsLoading = true;
+  try {
+    await setComponents(url);
     suspendMain();
+  } finally {
+    window.__meowcadComponentsLoading = false;
+  }
+};
+
+browser.runtime.onMessage.addListener((request, _sender, sendResponse) => {
+  if (request?.componentsUrl && typeof request.componentsUrl === 'string') {
+    sendResponse?.({ ok: true });
+    handleComponentsUrl(request.componentsUrl);
   }
 });
+
+// Proactively pull last cached componentsUrl for this tab in case components.json loaded before content.js booted
+if (browser?.runtime?.id) {
+  try {
+    browser.runtime.sendMessage(
+      { type: 'GET_LAST_COMPONENTS_URL', action: 'GET_LAST_COMPONENTS_URL' },
+      (res) => {
+        if (browser.runtime?.lastError) return;
+        if (res?.componentsUrl) {
+          handleComponentsUrl(res.componentsUrl);
+        }
+      }
+    );
+  } catch (e) { }
+}
 
 const setComponents = async url => {
   const getTextContentOfText = htmlString => {
@@ -50,12 +79,28 @@ const setComponents = async url => {
     if (!res.ok)
       return;
 
-    let json = await res.json();
-    json = json
-      .filter(component => component._items)
+    let rawJson = await res.json();
+
+    // Expose raw metadata for ALL components (not only quiz `_items`) for Auto-Walker
+    if (Array.isArray(rawJson)) {
+      for (const raw of rawJson) {
+        if (!raw || !raw._id) continue;
+        componentMeta.set(raw._id, {
+          _id: raw._id,
+          _parentId: raw._parentId || null,
+          _component: raw._component || null,
+          _setCompletionOn: raw._setCompletionOn || null,
+          _pageLevelProgress: raw._pageLevelProgress ? { ...raw._pageLevelProgress } : null,
+          _isOptional: !!raw._isOptional
+        });
+      }
+    }
+
+    let json = (Array.isArray(rawJson) ? rawJson : [])
+      .filter(component => component && Array.isArray(component._items) && component._items.length > 0)
       .filter(component => !components.map(c => c._id).includes(component._id))
       .map(component => {
-        component.body = getTextContentOfText(component.body);
+        component.body = getTextContentOfText(component.body || '');
         return component;
       });
 
@@ -75,28 +120,37 @@ const setComponents = async url => {
   }
 };
 
-const setQuestionSections = async (retryCount = 0) => {
+export const setQuestionSections = async (retryCount = 0) => {
   const MAX_RETRIES = 10;
   let isAtLeaseOneSet = false;
 
   for (const component of components) {
+    if (!component || !component._id || !Array.isArray(component._items) || component._items.length === 0) {
+      continue;
+    }
+
+    const firstItem = component._items[0];
+    if (!firstItem || typeof firstItem !== 'object') {
+      continue;
+    }
+
     const questionDiv = deepHtmlSearch(document, `.${CSS.escape(component._id)}`);
 
     if (questionDiv) {
       isAtLeaseOneSet = true;
       let questionType = 'basic';
 
-      if (component._items[0].text && component._items[0]._options) {
+      if (firstItem.text && firstItem._options) {
         questionType = 'dropdownSelect';
-      } else if (component._items[0].question && component._items[0].answer) {
+      } else if (firstItem.question && firstItem.answer) {
         questionType = 'match';
-      } else if (component._items[0]._graphic?.alt && component._items[0]._graphic?.src) {
+      } else if (firstItem._graphic?.alt && firstItem._graphic?.src) {
         questionType = 'yesNo';
-      } else if (component._items[0].id && component._items[0]._options?.text) {
+      } else if (firstItem.id && firstItem._options?.text) {
         questionType = 'openTextInput';
-      } else if (component._items[0].preText && component._items[0].postText && component._items[0]._options?.[0]?.text) {
+      } else if (firstItem.preText && firstItem.postText && firstItem._options?.[0]?.text) {
         questionType = 'fillBlanks';
-      } else if (component._items[0]._options?.[0].text && typeof component._items[0]._options?.[0]._isCorrect === 'boolean') {
+      } else if (firstItem._options?.[0]?.text && typeof firstItem._options?.[0]?._isCorrect === 'boolean') {
         questionType = 'tableDropdown';
       }
 

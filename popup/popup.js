@@ -35,8 +35,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
     const modelsByProvider = {
         openai: [
+            { id: 'gpt-4o-mini', name: 'GPT-4o Mini (Default)' },
             { id: 'gpt-4o', name: 'GPT-4o (Newest)' },
-            { id: 'gpt-4o-mini', name: 'GPT-4o Mini' },
             { id: 'gpt-4-turbo', name: 'GPT-4 Turbo' }
         ],
         gemini: [
@@ -47,6 +47,12 @@ document.addEventListener('DOMContentLoaded', () => {
         deepseek: [
             { id: 'deepseek-chat', name: 'DeepSeek Chat (V3)' }
         ]
+    };
+
+    const defaultModelByProvider = {
+        openai: 'gpt-4o-mini',
+        gemini: 'gemini-2.5-flash',
+        deepseek: 'deepseek-chat'
     };
 
     // ── Load saved states ──
@@ -84,8 +90,13 @@ document.addEventListener('DOMContentLoaded', () => {
             if (btnSolveAllIcon) btnSolveAllIcon.innerHTML = ICON_SOLVE_ALL;
             if (btnSolveAllLabel) btnSolveAllLabel.textContent = 'Solve All';
             if (solveAllProgressEl) {
-                solveAllProgressEl.textContent = '';
-                solveAllProgressEl.classList.remove('visible');
+                if (statusText) {
+                    solveAllProgressEl.textContent = statusText;
+                    solveAllProgressEl.classList.add('visible');
+                } else {
+                    solveAllProgressEl.textContent = '';
+                    solveAllProgressEl.classList.remove('visible');
+                }
             }
         }
         syncActionButtonsDisabled();
@@ -130,7 +141,7 @@ document.addEventListener('DOMContentLoaded', () => {
     chrome.storage.local.get(
         ['autoSolveEnabled', 'aiModeEnabled', 'stealthMode', 'isSolvingAll', 'solveAllStatus', 'isWalkingModule', 'walkerStatus', 'apiKey', 'aiProvider', 'aiModel', 'responseLogic'],
         (result) => {
-            if (autoSolveToggle) autoSolveToggle.checked = result.autoSolveEnabled ?? false;
+            if (autoSolveToggle) autoSolveToggle.checked = result.autoSolveEnabled ?? true;
             if (aiToggle) aiToggle.checked = result.aiModeEnabled ?? false;
             updateStealthIndicator(!!result.stealthMode);
             updateSolveAllUi(!!result.isSolvingAll, result.solveAllStatus || '');
@@ -201,13 +212,14 @@ document.addEventListener('DOMContentLoaded', () => {
     // ── Provider/Model Logic ──
     function updateModelList(provider, selectedModel) {
         if (!modelSelect || !modelsByProvider[provider]) return;
-        
+
+        const targetModel = selectedModel || defaultModelByProvider[provider];
         modelSelect.innerHTML = '';
         modelsByProvider[provider].forEach(model => {
             const option = document.createElement('option');
             option.value = model.id;
             option.textContent = model.name;
-            if (model.id === selectedModel) option.selected = true;
+            if (model.id === targetModel) option.selected = true;
             modelSelect.appendChild(option);
         });
     }
@@ -264,22 +276,38 @@ document.addEventListener('DOMContentLoaded', () => {
             return;
         }
 
-        chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-            if (tabs[0]?.id) {
-                chrome.tabs.sendMessage(tabs[0].id, { action: 'SOLVE_ALL_QUESTIONS' }).catch(() => { });
-            }
-        });
+        if (isWalkingModuleActive) return;
 
+        chrome.storage.local.set({ solveAllStatus: '' });
         btnSolveAll.classList.add('solving');
         if (btnSolveAllLabel) btnSolveAllLabel.textContent = 'Starting...';
 
-        // If no frame starts the loop (e.g. not on a quiz page), smoothly reset the button
+        // If no frame starts the loop (e.g. not on a quiz page), smoothly reset and keep any status message
         if (solveAllStartFallbackTimer) clearTimeout(solveAllStartFallbackTimer);
         solveAllStartFallbackTimer = setTimeout(() => {
             if (!isSolvingAllActive) {
-                updateSolveAllUi(false, '');
+                chrome.storage.local.get(['solveAllStatus'], (res) => {
+                    const fallbackMsg = res?.solveAllStatus || 'Tidak ada soal aktif. Pastikan berada di halaman kuis/exam NetAcad.';
+                    updateSolveAllUi(false, fallbackMsg);
+                });
             }
-        }, 1200);
+        }, 1400);
+
+        chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+            const tab = tabs?.[0];
+            if (!tab?.id) {
+                updateSolveAllUi(false, 'Tab aktif tidak ditemukan.');
+                return;
+            }
+            const tabUrl = tab.url || '';
+            if (tabUrl && !/^https:\/\/([^/]+\.)?netacad\.(com|net)\b/i.test(tabUrl)) {
+                updateSolveAllUi(false, 'Buka halaman kuis/exam NetAcad terlebih dahulu.');
+                return;
+            }
+            chrome.tabs.sendMessage(tab.id, { action: 'SOLVE_ALL_QUESTIONS' }).catch(() => {
+                updateSolveAllUi(false, 'Refresh halaman NetAcad (F5) terlebih dahulu.');
+            });
+        });
     });
 
     // ── Auto-Complete Module / Stop Walker Action ──

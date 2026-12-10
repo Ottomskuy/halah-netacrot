@@ -1,14 +1,17 @@
 import { deepHtmlSearch, getRoot } from "./domHelper.js";
-import { isStealthModeActive, onStealthModeChange } from "./stealth-manager.js";
+import { isStealthModeActive } from "./stealth-manager.js";
 
 const browser = chrome;
 
 const FORBIDDEN_TEXT_REGEX =
-  /\b(reset|retry|try\s*again|show\s*(correct\s*|model\s*)?answer|hide\s*answer|skip(\s*all)?(\s*question)?|start|back|prev(ious)?|cancel|end\s*(assessment|exam|quiz|test|attempt)|finish(\s*(assessment|exam|quiz|test|attempt))?|submit\s*(all|final|exam|assessment|quiz|test)(\s*and\s*finish)?|complete\s*(assessment|exam)|turn\s*in|review|toggle\s*outline|theme|fullscreen|search|accessibility|announcement)\b/i;
+  /\b(reset|retry|try\s*again|show\s*(correct\s*|model\s*)?answer|hide\s*answer|skip(\s*all)?(\s*question)?|start|back|prev(ious)?|cancel|end\s*(assessment|exam|quiz|test|attempt)|finish(\s*(assessment|exam|quiz|test|attempt))?|submit\s*(all|final|exam|assessment|quiz|test)(\s*and\s*finish)?|complete\s*(assessment|exam)|turn\s*in|review|toggle\s*outline|theme|fullscreen|search|accessibility|announcement|atur\s*ulang|ulangi|coba\s*lagi|tampilkan\s*jawaban(\s*benar)?|sembunyikan\s*jawaban|lewati(\s*semua)?(\s*pertanyaan)?|mulai|kembali|sebelumnya|batal|akhiri(\s*(ujian|kuis|penilaian|tes))?|selesai(\s*(ujian|kuis|penilaian|tes))?|selesaikan(\s*(ujian|kuis|penilaian|tes))?|kumpulkan(\s*(semua|ujian|akhir))?|kirim\s*(semua|ujian|akhir)|tinjau|r[eé]initialiser|reiniciar|terminer|finalizar|afficher\s*la\s*r[eé]ponse|mostrar\s*respuesta)\b/i;
 
-const SUBMIT_TEXT_REGEX = /^(submit|check(\s*answer)?|verify|save\s*answer)$/i;
-const NEXT_TEXT_REGEX = /^(next|next\s*question|continue)$/i;
-const MODAL_DISMISS_REGEX = /^(close|continue|ok|okay|got\s*it|next|done|dismiss)$/i;
+const SUBMIT_TEXT_REGEX =
+  /^(submit|check(\s*answer)?|verify|save\s*answer|kirim(\s*jawaban)?|periksa(\s*jawaban)?|cek(\s*jawaban)?|simpan(\s*jawaban)?|verifikasi|enviar|comprobar|soumettre|v[eé]rifier|absenden|pr[uü]fen)$/i;
+const NEXT_TEXT_REGEX =
+  /^(next|next\s*question|continue|lanjut(kan)?|berikutnya|soal\s*berikutnya|pertanyaan\s*berikutnya|selanjutnya|siguiente|continuar|suivant|continuer|weiter)$/i;
+const MODAL_DISMISS_REGEX =
+  /^(close|continue|ok|okay|got\s*it|next|done|dismiss|tutup|lanjut(kan)?|mengerti|paham|berikutnya|oke|cerrar|fermer)$/i;
 
 const FORBIDDEN_SELECTOR = [
   '.meowcad-actions',
@@ -51,6 +54,7 @@ let isRunningInThisFrame = false;
 let isManagedByWalker = false;
 let abortRequested = false;
 let listenersInitialized = false;
+let lastTerminalStatus = '';
 
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -161,18 +165,17 @@ export function isSubmitActionButton(btn) {
     return true;
   }
 
-  // Adapt / sgpulse submit classes (still guarded by forbidden-text filter above)
+  // Adapt / sgpulse standard action submit classes (already guarded by FORBIDDEN_SELECTOR & FORBIDDEN_TEXT_REGEX above)
+  // Allows localized labels such as "Kirim", "Periksa", "Enviar", "Soumettre", etc.
   const hasSubmitClass =
     btn.classList?.contains('submit-button') ||
     btn.classList?.contains('btn__action') ||
     btn.classList?.contains('js-btn-action') ||
-    btn.classList?.contains('buttons__action');
+    btn.classList?.contains('buttons__action') ||
+    btn.getAttribute?.('data-action') === 'submit';
 
   if (hasSubmitClass) {
-    // Only treat as submit if label is empty or contains submit/check (never Reset/Show Answer)
-    if (!text || /\b(submit|check)\b/i.test(text) || /\b(submit|check)\b/i.test(aria)) {
-      return true;
-    }
+    return true;
   }
 
   return false;
@@ -500,17 +503,20 @@ function showProgressToast(title, message) {
   } catch (e) { }
 }
 
-export function stopSolveAllLoop(reason = '', silent = false) {
+export function stopSolveAllLoop(reason = '', silent = false, terminalStatus = '') {
   const wasRunning = isRunningInThisFrame;
   const wasManaged = isManagedByWalker;
   abortRequested = true;
   activeRunToken++;
   isRunningInThisFrame = false;
   isManagedByWalker = false;
+  if (terminalStatus) {
+    lastTerminalStatus = terminalStatus;
+  }
 
   if (wasRunning) {
     if (!wasManaged) {
-      updateStorageState(false, '');
+      updateStorageState(false, terminalStatus || '');
     }
     if (!silent && reason) {
       showProgressToast('Solve All', reason);
@@ -528,13 +534,6 @@ export function initSolveAllGlobalGuards() {
       stopSolveAllLoop('Solve All stopped (Escape).', isManagedByWalker);
     }
   }, true);
-
-  // Activating Stealth Mode (Alt + H) immediately stops the loop silently
-  onStealthModeChange((enabled) => {
-    if (enabled && isRunningInThisFrame) {
-      stopSolveAllLoop('', true);
-    }
-  });
 
   // Sync stop signals across popup and frames
   if (browser?.runtime?.id) {
@@ -562,6 +561,16 @@ export function initSolveAllGlobalGuards() {
         changes.isWalkingModule.newValue === false &&
         isRunningInThisFrame &&
         isManagedByWalker
+      ) {
+        stopSolveAllLoop('', true);
+      }
+      // Only abort when Stealth Mode is actively toggled ON (false -> true) WHILE running;
+      // pre-existing stealthMode=true hydration on iframe reload must NOT silently abort Solve All.
+      if (
+        Object.prototype.hasOwnProperty.call(changes, 'stealthMode') &&
+        changes.stealthMode.newValue === true &&
+        changes.stealthMode.oldValue !== true &&
+        isRunningInThisFrame
       ) {
         stopSolveAllLoop('', true);
       }
@@ -611,6 +620,7 @@ export async function runAutoSolveAdvanceLoop({
   isRunningInThisFrame = true;
   isManagedByWalker = !!managedByWalker;
   abortRequested = false;
+  lastTerminalStatus = '';
 
   const processedKeys = new Set();
   let solvedCount = 0;
@@ -619,6 +629,20 @@ export async function runAutoSolveAdvanceLoop({
   let sawMultiQuestionPage = false;
 
   try {
+    // Guard upfront: if running in AI Mode / Visual Extractor, Auto-Click requires responseLogic === 'letter-only'
+    const initialAiMode = typeof isAiModeResolver === 'function' ? await isAiModeResolver() : false;
+    if (initialAiMode && browser?.storage?.local?.get) {
+      try {
+        const stored = await browser.storage.local.get(['responseLogic']);
+        const logic = stored?.responseLogic || 'letter-only';
+        if (logic !== 'letter-only') {
+          const msg = 'Auto-Click butuh AI Answer Mode: letter-only di Settings.';
+          stopSolveAllLoop(msg, managedByWalker, msg);
+          return { solvedCount: 0, aborted: true, error: msg };
+        }
+      } catch (e) { }
+    }
+
     if (!managedByWalker) {
       updateStorageState(true, 'Starting Solve All...');
     }
@@ -654,10 +678,16 @@ export async function runAutoSolveAdvanceLoop({
 
       if (shouldAbort(runToken)) break;
 
-      // If AI failed or didn't click (e.g., error or non-letter-only mode), avoid submitting empty answer
+      // If AI failed or responseLogic is not letter-only, abort clearly instead of skipping silently
+      if (solveResult && solveResult.nonLetterOnly) {
+        const msg = 'Auto-Click butuh AI Answer Mode: letter-only di Settings.';
+        stopSolveAllLoop(msg, managedByWalker, msg);
+        return { solvedCount, aborted: true, error: msg };
+      }
+
       if (solveResult && solveResult.ok === false) {
         const errText = solveResult.error || 'Failed to solve question.';
-        stopSolveAllLoop(`Stopped: ${errText}`, managedByWalker);
+        stopSolveAllLoop(`Stopped: ${errText}`, managedByWalker, `Stopped: ${errText}`);
         return { solvedCount, aborted: true, error: errText };
       }
 
@@ -776,16 +806,18 @@ export async function runAutoSolveAdvanceLoop({
     return { solvedCount, aborted: wasAborted };
   } catch (err) {
     console.error('NetAcad Pokoe Jos: Solve All error', err);
+    const errMsg = err?.message || 'Unexpected error.';
+    lastTerminalStatus = `Stopped: ${errMsg}`;
     if (!managedByWalker) {
-      showProgressToast('Solve All Error', err?.message || 'Unexpected error.');
+      showProgressToast('Solve All Error', errMsg);
     }
-    return { solvedCount, aborted: true, error: err?.message || 'Unexpected error.' };
+    return { solvedCount, aborted: true, error: errMsg };
   } finally {
     if (runToken === activeRunToken) {
       isRunningInThisFrame = false;
       isManagedByWalker = false;
       if (!managedByWalker) {
-        updateStorageState(false, '');
+        updateStorageState(false, lastTerminalStatus || '');
       }
     }
   }

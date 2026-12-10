@@ -216,6 +216,108 @@ function triggerOptionClick(inputEl, clickTarget, containerEl) {
 }
 
 /**
+ * Extracts target answer letters (A–Z) from an AI response while resisting false positives
+ * like the English pronoun "I" in slightly verbose outputs.
+ *
+ * Supports: "A", "A\nC", "A, C", "(A)", "(B), (D)", "A. Option text", "**B**",
+ * "The answer is B", "Answers: A and C".
+ * Safely skips matching pair responses ("A => B" or "A -> B").
+ */
+export function parseAnswerLetters(aiResponseText, maxOptions = 26) {
+  if (!aiResponseText || typeof aiResponseText !== 'string') return [];
+
+  // Skip matching pair syntax (e.g. "A => B" or "A -> B")
+  if (/(=>|->)/.test(aiResponseText)) return [];
+
+  // Strip common markdown emphasis around letters (e.g. **A**, `B`, __C__)
+  const cleaned = aiResponseText.replace(/[*_`~]/g, '').trim();
+  if (!cleaned) return [];
+
+  const filterValid = (letters) => {
+    const unique = [];
+    const seen = new Set();
+    for (const raw of letters) {
+      const upper = raw.toUpperCase();
+      const idx = upper.charCodeAt(0) - 65;
+      if (idx >= 0 && idx < maxOptions && !seen.has(upper)) {
+        seen.add(upper);
+        unique.push(upper);
+      }
+    }
+    return unique;
+  };
+
+  const lines = cleaned.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+
+  // 1. Pure letter lines or letter lists: "A", "(A)", "A.", "A, C", "- A", "(A), (C)", "A and C"
+  const pureListLetters = [];
+  const pureLineRegex = /^[\-•*\s()[\]]*([A-Z])(?:(?:\s*[,;&/]\s*|\s+(?:and|dan)\s+)[\s()[\]]*([A-Z]))*[\s.)\]]*$/;
+  let allLinesPure = lines.length > 0;
+  for (const line of lines) {
+    if (pureLineRegex.test(line)) {
+      const found = line.match(/\b[A-Z]\b/g) || [];
+      pureListLetters.push(...found);
+    } else {
+      allLinesPure = false;
+    }
+  }
+  if (allLinesPure && pureListLetters.length > 0) {
+    return filterValid(pureListLetters);
+  }
+
+  // 2. Leading option labels on lines: "A. Router...", "A) Router...", "(A) Router..."
+  const leadingLetters = [];
+  for (const line of lines) {
+    const m = line.match(/^[\-•*\s]*(?:\(([A-Z])\)|\[([A-Z])\]|([A-Z])[\).:])(?:\s+|$)/);
+    if (m) {
+      const letter = m[1] || m[2] || m[3];
+      if (letter) leadingLetters.push(letter);
+    }
+  }
+  if (leadingLetters.length > 0) {
+    return filterValid(leadingLetters);
+  }
+
+  // 3. Explicit answer declarations in verbose replies: "I think the answer is B." / "Answers: A, C"
+  const declaredLetters = [];
+  const declRegex = /(?:answers?|options?|choices?|jawaban|pilihan)\s*(?:is|are|adalah|:|=)\s*([^\n.!?]+)/gi;
+  let declMatch;
+  while ((declMatch = declRegex.exec(cleaned)) !== null) {
+    const segment = declMatch[1];
+    const segLetters = segment.match(/(?:\(([A-Z])\)|\[([A-Z])\]|\b([A-Z])\b)/g) || [];
+    for (const token of segLetters) {
+      const ch = token.replace(/[^A-Z]/g, '');
+      if (ch && ch !== 'I') {
+        declaredLetters.push(ch);
+      }
+    }
+  }
+  if (declaredLetters.length > 0) {
+    return filterValid(declaredLetters);
+  }
+
+  // 4. Parenthesized / bracketed letters anywhere: "(A)", "[C]"
+  const wrapped = [...cleaned.matchAll(/[\(\[]([A-Z])[\)\]]/g)].map(m => m[1]);
+  if (wrapped.length > 0) {
+    return filterValid(wrapped);
+  }
+
+  // 5. Safe fallback for standalone uppercase letters while excluding English pronoun "I"
+  //    and article "A" when followed by a lowercase word (e.g., "A router...")
+  const fallbackLetters = [];
+  const tokenRegex = /\b([A-Z])\b/g;
+  let m;
+  while ((m = tokenRegex.exec(cleaned)) !== null) {
+    const letter = m[1];
+    const after = cleaned.slice(m.index + 1);
+    if (letter === 'I' && cleaned.length > 3) continue;
+    if (letter === 'A' && /^\s+[a-z]/.test(after)) continue;
+    fallbackLetters.push(letter);
+  }
+  return filterValid(fallbackLetters);
+}
+
+/**
  * Parses single uppercase answer letters (A–Z) from an AI `letter-only` response
  * and clicks the corresponding option elements in the page.
  *
@@ -229,13 +331,9 @@ export async function autoClickAiAnswer(aiResponseText, optionElements) {
   if (!aiResponseText || typeof aiResponseText !== 'string') return false;
   if (!Array.isArray(optionElements) || optionElements.length === 0) return false;
 
-  // Skip matching pair syntax (e.g. "A => B" or "A -> B")
-  if (/(=>|->)/.test(aiResponseText)) return false;
+  const uniqueLetters = parseAnswerLetters(aiResponseText, optionElements.length);
+  if (uniqueLetters.length === 0) return false;
 
-  const matches = aiResponseText.match(/\b[A-Z]\b/g);
-  if (!matches || matches.length === 0) return false;
-
-  const uniqueLetters = [...new Set(matches)];
   const targetIndices = uniqueLetters
     .map(letter => letter.charCodeAt(0) - 65)
     .filter(idx => idx >= 0 && idx < optionElements.length);

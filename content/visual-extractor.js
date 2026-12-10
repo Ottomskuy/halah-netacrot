@@ -1,12 +1,13 @@
 import { deepHtmlSearch, getRoot, getSearchRoots } from "./domHelper.js";
 import { autoClickAiAnswer } from "./ai-auto-clicker.js";
 import { applyStealthToElement } from "./stealth-manager.js";
-import { runAutoSolveAdvanceLoop, initSolveAllGlobalGuards } from "./solve-all-engine.js";
+import { runAutoSolveAdvanceLoop, initSolveAllGlobalGuards, isSolveAllRunning } from "./solve-all-engine.js";
 
 (() => {
     let autoInjectEnabled = false;
     let injectedButtonsList = [];
     let appRootObservedEl = null;
+    let injectTimeout = null;
 
     initSolveAllGlobalGuards();
 
@@ -70,9 +71,9 @@ import { runAutoSolveAdvanceLoop, initSolveAllGlobalGuards } from "./solve-all-e
         }
     }
 
-    // Load initial settings
+    // Load initial settings (fresh install defaults autoSolveEnabled to true)
     chrome.storage.local.get(['autoSolveEnabled'], (res) => {
-        autoInjectEnabled = !!res.autoSolveEnabled;
+        autoInjectEnabled = res?.autoSolveEnabled ?? true;
         if (autoInjectEnabled) initializeSentinel();
     });
 
@@ -439,13 +440,27 @@ import { runAutoSolveAdvanceLoop, initSolveAllGlobalGuards } from "./solve-all-e
                 }
 
                 const res = await new Promise((resolve) => {
-                    chrome.runtime.sendMessage(
-                        {
-                            type: 'AI_SOLVE_REQUEST',
-                            payload: { question: currentExtracted.question, options: aiOptions }
-                        },
-                        (response) => resolve(response)
-                    );
+                    try {
+                        chrome.runtime.sendMessage(
+                            {
+                                type: 'AI_SOLVE_REQUEST',
+                                payload: { question: currentExtracted.question, options: aiOptions }
+                            },
+                            (response) => {
+                                const lastErr = chrome.runtime?.lastError;
+                                if (lastErr) {
+                                    resolve({
+                                        success: false,
+                                        error: `Extension connection error: ${lastErr.message || 'Service worker disconnected. Refresh halaman (F5).'}`
+                                    });
+                                    return;
+                                }
+                                resolve(response || { success: false, error: 'No response from background service worker.' });
+                            }
+                        );
+                    } catch (err) {
+                        resolve({ success: false, error: err?.message || 'Extension context error.' });
+                    }
                 });
 
                 solveBtn.innerHTML = '✨ Solve';
@@ -453,13 +468,15 @@ import { runAutoSolveAdvanceLoop, initSolveAllGlobalGuards } from "./solve-all-e
                 if (res?.success) {
                     if (window.meowToaster) window.meowToaster.show('AI Analysis', res.answer);
 
+                    const settings = await chrome.storage.local.get(['responseLogic']);
+                    const logic = settings?.responseLogic || 'letter-only';
+                    if (logic !== 'letter-only') {
+                        return { ok: true, mode: 'ai', clicked: false, nonLetterOnly: true, responseLogic: logic };
+                    }
+
                     let clicked = false;
                     if (!currentExtracted.isMatching && currentExtracted.optionElements?.length > 0) {
-                        const settings = await chrome.storage.local.get(['responseLogic']);
-                        const logic = settings?.responseLogic || 'letter-only';
-                        if (logic === 'letter-only') {
-                            clicked = await autoClickAiAnswer(res.answer, currentExtracted.optionElements);
-                        }
+                        clicked = await autoClickAiAnswer(res.answer, currentExtracted.optionElements);
                     }
                     return { ok: true, mode: 'ai', clicked };
                 }
@@ -530,7 +547,6 @@ import { runAutoSolveAdvanceLoop, initSolveAllGlobalGuards } from "./solve-all-e
         });
     }
 
-    let injectTimeout = null;
     function debouncedInjectButtons() {
         if (injectTimeout) clearTimeout(injectTimeout);
         injectTimeout = setTimeout(injectButtons, 200);
@@ -590,7 +606,31 @@ import { runAutoSolveAdvanceLoop, initSolveAllGlobalGuards } from "./solve-all-e
         document.addEventListener('DOMContentLoaded', startBodyObserver, { once: true });
     }
 
-    function handleSolveAllVisual() {
+    async function handleSolveAllVisual() {
+        // Yield briefly so ui-manager.js (Native Solver) always gets priority on module quizzes
+        await new Promise(resolve => setTimeout(resolve, 90));
+        if (isSolveAllRunning()) return;
+
+        // If components.json is actively loading or native components are present on this page,
+        // wait briefly for Native buttons (`[id^="meowcad-actions-"]`) before falling back to Visual AI
+        const hasPendingNative = () =>
+            !!window.__meowcadComponentsLoading ||
+            (Array.isArray(window.netacadComponents) && window.netacadComponents.length > 0);
+
+        if (hasPendingNative()) {
+            const waitStart = Date.now();
+            while (Date.now() - waitStart < 700) {
+                if (isSolveAllRunning()) return;
+                const nativeNow = deepHtmlSearch(document, '[id^="meowcad-actions-"]', false, Infinity);
+                if (Array.isArray(nativeNow) && nativeNow.some(el => el && el.isConnected && !isOwnedByAnotherLoadedFrame(el))) {
+                    return;
+                }
+                if (!window.__meowcadComponentsLoading) break;
+                await new Promise(resolve => setTimeout(resolve, 100));
+            }
+            if (isSolveAllRunning()) return;
+        }
+
         runAutoSolveAdvanceLoop({
             buttonSelector: '.visual-extractor-actions button[data-meowcad-role="solve"]',
             isAiModeResolver: async () => true,

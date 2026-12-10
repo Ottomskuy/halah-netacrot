@@ -41,9 +41,9 @@ const handleSolveAllNative = () => {
 export const initUiManager = () => {
   initSolveAllGlobalGuards();
 
-  // Load initial state
+  // Load initial state (fresh install defaults autoSolveEnabled to true)
   browser.storage.local.get(['autoSolveEnabled', 'aiModeEnabled'], (result) => {
-    inPageButtonsEnabled = result.autoSolveEnabled ?? false;
+    inPageButtonsEnabled = result.autoSolveEnabled ?? true;
     aiModeEnabled = result.aiModeEnabled ?? false;
     if (inPageButtonsEnabled) applyButtonState();
   });
@@ -167,25 +167,41 @@ const injectButtonsToQuestion = (question) => {
       }
 
       const response = await new Promise((resolve) => {
-        browser.runtime.sendMessage(
-          {
-            type: 'AI_SOLVE_REQUEST',
-            payload: { question: questionText, options: options }
-          },
-          (res) => resolve(res)
-        );
+        try {
+          browser.runtime.sendMessage(
+            {
+              type: 'AI_SOLVE_REQUEST',
+              payload: { question: questionText, options: options }
+            },
+            (res) => {
+              const lastErr = browser.runtime?.lastError;
+              if (lastErr) {
+                resolve({
+                  success: false,
+                  error: `Extension connection error: ${lastErr.message || 'Service worker disconnected. Refresh halaman (F5).'}`
+                });
+                return;
+              }
+              resolve(res || { success: false, error: 'No response from background service worker.' });
+            }
+          );
+        } catch (err) {
+          resolve({ success: false, error: err?.message || 'Extension context error.' });
+        }
       });
 
       if (response?.success) {
         window.meowToaster?.show('AI Analysis', response.answer);
 
+        const settings = await browser.storage.local.get(['responseLogic']);
+        const logic = settings?.responseLogic || 'letter-only';
+        if (logic !== 'letter-only') {
+          return { ok: true, mode: 'ai', clicked: false, nonLetterOnly: true, responseLogic: logic };
+        }
+
         let clicked = false;
         if (!isMatching && question.questionType !== 'dropdownSelect' && optionElements.length > 0) {
-          const settings = await browser.storage.local.get(['responseLogic']);
-          const logic = settings?.responseLogic || 'letter-only';
-          if (logic === 'letter-only') {
-            clicked = await autoClickAiAnswer(response.answer, optionElements);
-          }
+          clicked = await autoClickAiAnswer(response.answer, optionElements);
         }
         return { ok: true, mode: 'ai', clicked };
       }
