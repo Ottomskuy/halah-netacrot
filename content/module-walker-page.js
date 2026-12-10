@@ -9,6 +9,7 @@ import {
   isForbiddenWalkerElement,
   isElementVisible,
   clickActiveTrickleButtons,
+  sweepElementForInview,
   detectComponentTypeInfo,
   handleComponent,
   completeModuleQuizzes
@@ -20,20 +21,34 @@ const browser = chrome;
 
 const WALKER_MSG_SOURCE = 'MEOWCAD_WALKER';
 const NON_COMPLETABLE_TAGS = new Set(['blank-view', 'quicknav-view', 'mentor-view']);
-const COMPONENT_QUERY_SELECTOR = [
+const CUSTOM_COMPONENT_HOST_TAGS = [
   '[sgpulse-type="component"]',
-  '.component',
   'syntax-checker-view',
   'storyline-view',
   'tabs-view',
   'accordion-view',
   'flipcard-view',
+  'flipper-view',
   'narrative-view',
   'hotgraphic-view',
+  'hotgrid-view',
   'reveal-view',
   'stacklist-view',
+  'stacker-view',
   'expose-view',
-  'media-view'
+  'blinds-view',
+  'expandable-card-view',
+  'clickandlearn-view',
+  'media-view',
+  'brightcove-view',
+  'gmcq-view',
+  'simgmcq-view',
+  'simmcq-view',
+  'matching-graphic-view'
+];
+const COMPONENT_QUERY_SELECTOR = [
+  '.component',
+  ...CUSTOM_COMPONENT_HOST_TAGS
 ].join(', ');
 
 const PAGE_READY_TIMEOUT_MS = 4000;
@@ -391,15 +406,12 @@ export async function performNaturalStepScroll(pageView, ctx) {
     await ctx.abortableSleep(220);
   }
 
-  // Explicitly bring any still-incomplete blocks/components into view
+  // Explicitly sweep any still-incomplete blocks/components across top & bottom edges (supports tall components)
   if (pageView && !ctx.shouldAbort()) {
     const incompleteBlocks = deepHtmlSearch(pageView, '.block:not(.is-complete), .component:not(.is-complete)', false, Infinity);
     for (const el of incompleteBlocks) {
       if (ctx.shouldAbort()) return;
-      try {
-        el.scrollIntoView?.({ behavior: 'auto', block: 'center' });
-      } catch (e) { }
-      await ctx.abortableSleep(110);
+      await sweepElementForInview(el, ctx);
     }
   }
 }
@@ -410,8 +422,7 @@ export async function performNaturalStepScroll(pageView, ctx) {
 function collectUniqueComponents(pageView) {
   if (!pageView) return [];
   const raw = deepHtmlSearch(pageView, COMPONENT_QUERY_SELECTOR, false, Infinity);
-  const hostSelector =
-    '[sgpulse-type="component"], syntax-checker-view, storyline-view, tabs-view, accordion-view, flipcard-view, narrative-view, hotgraphic-view, reveal-view, stacklist-view, expose-view, media-view';
+  const hostSelector = CUSTOM_COMPONENT_HOST_TAGS.join(', ');
   const byId = new Map();
   const anonymous = [];
 

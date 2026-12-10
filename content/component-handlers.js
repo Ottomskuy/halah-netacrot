@@ -22,26 +22,40 @@ const FORBIDDEN_WALKER_SELECTOR = [
   '.meowcad-solve-btn'
 ].join(', ');
 
-const PASSIVE_TYPES = new Set(['text', 'graphic', 'table', 'dynamic-graphic', 'packettracer']);
+const PASSIVE_TYPES = new Set(['text', 'graphic', 'table', 'dynamic-graphic', 'packettracer', 'code', 'commandwindow']);
 const MULTI_ITEM_TYPES = new Set([
   'tabs',
   'accordion',
   'flipcard',
+  'flipper',
   'narrative',
   'hotgraphic',
+  'hotgrid',
   'reveal',
   'stacklist',
-  'expose'
+  'stacker',
+  'expose',
+  'blinds',
+  'expandable-card',
+  'clickandlearn',
+  'cards',
+  'switch-it'
 ]);
 const QUIZ_TYPES = new Set([
   'mcq',
   'gmcq',
+  'simgmcq',
+  'simmcq',
   'matching',
   'matching-dropdown',
+  'matching-graphic',
   'object-matching',
+  'table-dropdown',
   'association',
   'ordering',
+  'dragwords',
   'textinput',
+  'opentextinput',
   'slider',
   'fillblanks',
   'yesno',
@@ -314,7 +328,7 @@ export function detectComponentTypeInfo(compEl, meta = getComponentMeta(compEl))
     if (PASSIVE_TYPES.has(c)) return { kind: 'passive', typeName: c };
     if (MULTI_ITEM_TYPES.has(c)) return { kind: 'multi-item', typeName: c };
     if (c === 'syntax-checker' || c === 'syntaxchecker') return { kind: 'syntax-checker', typeName: 'syntax-checker' };
-    if (c === 'media' || c === 'video') return { kind: 'media', typeName: 'media' };
+    if (c === 'media' || c === 'video' || c === 'brightcove') return { kind: 'media', typeName: c === 'brightcove' ? 'brightcove' : 'media' };
     if (c === 'storyline') return { kind: 'storyline', typeName: 'storyline' };
     if (QUIZ_TYPES.has(c)) return { kind: 'quiz', typeName: c };
   }
@@ -324,15 +338,15 @@ export function detectComponentTypeInfo(compEl, meta = getComponentMeta(compEl))
     const m = combinedClasses.match(/\b(dynamic-graphic|packettracer|graphic|table|text)\b/);
     return { kind: 'passive', typeName: m[1] };
   }
-  if (/\b(tabs|accordion|flipcard|narrative|hotgraphic|reveal|stacklist|expose)\b/.test(combinedClasses)) {
-    const m = combinedClasses.match(/\b(tabs|accordion|flipcard|narrative|hotgraphic|reveal|stacklist|expose)\b/);
+  if (/\b(tabs|accordion|flipcard|flipper|narrative|hotgraphic|hotgrid|reveal|stacklist|stacker|expose|blinds|expandable-card|clickandlearn|cards|switch-it)\b/.test(combinedClasses)) {
+    const m = combinedClasses.match(/\b(tabs|accordion|flipcard|flipper|narrative|hotgraphic|hotgrid|reveal|stacklist|stacker|expose|blinds|expandable-card|clickandlearn|cards|switch-it)\b/);
     return { kind: 'multi-item', typeName: m[1] };
   }
   if (/\bsyntax-checker\b/.test(combinedClasses)) return { kind: 'syntax-checker', typeName: 'syntax-checker' };
-  if (/\bmedia\b/.test(combinedClasses)) return { kind: 'media', typeName: 'media' };
+  if (/\b(media|brightcove)\b/.test(combinedClasses)) return { kind: 'media', typeName: /\bbrightcove\b/.test(combinedClasses) ? 'brightcove' : 'media' };
   if (/\bstoryline\b/.test(combinedClasses)) return { kind: 'storyline', typeName: 'storyline' };
-  if (/\b(is-question|mcq|gmcq|matching|objectmatching|association|ordering|textinput|slider)\b/.test(combinedClasses)) {
-    const m = combinedClasses.match(/\b(mcq|gmcq|matching|objectmatching|association|ordering|textinput|slider|is-question)\b/);
+  if (/\b(is-question|simgmcq|simmcq|gmcq|mcq|matching-graphic|matching|objectmatching|table-dropdown|association|ordering|dragwords|fillblanks|textinput|yesno|slider)\b/.test(combinedClasses)) {
+    const m = combinedClasses.match(/\b(simgmcq|simmcq|gmcq|mcq|matching-graphic|matching|objectmatching|table-dropdown|association|ordering|dragwords|fillblanks|textinput|yesno|slider|is-question)\b/);
     return { kind: 'quiz', typeName: m[1] };
   }
 
@@ -352,11 +366,58 @@ async function dismissPopupIfOpen(ctx) {
   return false;
 }
 
-async function handlePassiveComponent(compEl, ctx) {
+/**
+ * Sweeps an element through the viewport to satisfy Adapt `sgpulse.js`'s tall-component `inview` rule:
+ * for elements taller than the viewport, both top edge (`rect.top < 0`) AND bottom edge (`rect.bottom <= innerHeight`)
+ * must be observed by `IntersectionObserver` before `_isComplete` triggers.
+ */
+export async function sweepElementForInview(el, ctx) {
+  if (!el || !el.isConnected || ctx?.shouldAbort?.()) return;
+
+  const viewH = window.innerHeight || document.documentElement?.clientHeight || 700;
+  let rect = null;
   try {
-    compEl.scrollIntoView?.({ behavior: 'auto', block: 'center' });
+    rect = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null;
   } catch (e) { }
-  await ctx.abortableSleep(140);
+
+  if (rect && rect.height > viewH * 0.85) {
+    try {
+      // 1. Align top of tall component, then nudge slightly past top edge so `rect.top < 0` (`hasSeenTop = true`)
+      el.scrollIntoView?.({ behavior: 'auto', block: 'start' });
+      window.dispatchEvent?.(new Event('scroll'));
+    } catch (e) { }
+    if (ctx?.abortableSleep && !(await ctx.abortableSleep(130))) return;
+
+    try {
+      const scrollEl = document.scrollingElement || document.documentElement || document.body;
+      if (scrollEl) {
+        scrollEl.scrollTop = (scrollEl.scrollTop || 0) + 60;
+      }
+      if (typeof window.scrollBy === 'function') {
+        window.scrollBy(0, 60);
+      }
+      window.dispatchEvent?.(new Event('scroll'));
+    } catch (e) { }
+    if (ctx?.abortableSleep && !(await ctx.abortableSleep(130))) return;
+
+    // 2. Align bottom of tall component inside viewport so `rect.bottom <= innerHeight` (`hasSeenBottom = true`)
+    try {
+      el.scrollIntoView?.({ behavior: 'auto', block: 'end' });
+      window.dispatchEvent?.(new Event('scroll'));
+    } catch (e) { }
+    if (ctx?.abortableSleep) await ctx.abortableSleep(150);
+    return;
+  }
+
+  try {
+    el.scrollIntoView?.({ behavior: 'auto', block: 'center' });
+    window.dispatchEvent?.(new Event('scroll'));
+  } catch (e) { }
+  if (ctx?.abortableSleep) await ctx.abortableSleep(140);
+}
+
+async function handlePassiveComponent(compEl, ctx) {
+  await sweepElementForInview(compEl, ctx);
   return { handled: true, completed: isComponentComplete(compEl), manualRequired: false };
 }
 
@@ -464,6 +525,24 @@ async function handleMultiItemComponent(compEl, ctx) {
     safeClick(item);
     await ctx.abortableSleep(200);
   }
+  if (isComponentComplete(compEl) || ctx.shouldAbort()) {
+    return { handled: true, completed: isComponentComplete(compEl), manualRequired: false };
+  }
+
+  // 9. Flipper / Hotgrid / Blinds / Stacker / Expandable-Card / ClickAndLearn / Switch-It
+  const extraItems = deepHtmlSearch(
+    compEl,
+    '.flipper-container, .flipper__item, .hotgrid__item-btn, .hotgrid__item, .blinds__item-btn, .blinds__item, .stacker__next, .stacker__button, .stacker__item, .expandable-card__btn, .expandable-card__header, .clickandlearn__item-btn, .clickandlearn__item, .switch-it__btn',
+    false,
+    Infinity
+  );
+  for (const item of extraItems) {
+    if (ctx.shouldAbort() || isComponentComplete(compEl)) break;
+    if (item.classList?.contains('is-visited')) continue;
+    safeClick(item);
+    await ctx.abortableSleep(200);
+    await dismissPopupIfOpen(ctx);
+  }
 
   return { handled: true, completed: isComponentComplete(compEl), manualRequired: false };
 }
@@ -492,6 +571,23 @@ async function safePlayVideo(video, timeoutMs = 1500) {
   } catch (e) { }
 }
 
+/**
+ * Keeps `<media-view>` centered inside the viewport because `sgpulse.js` attaches an
+ * `IntersectionObserver({ threshold: 0.1 })` that auto-pauses `.vjs-tech` if it leaves view.
+ */
+function ensureMediaCenteredInViewport(compEl, force = false) {
+  if (!compEl || typeof compEl.scrollIntoView !== 'function') return;
+  try {
+    if (!force && typeof compEl.getBoundingClientRect === 'function') {
+      const rect = compEl.getBoundingClientRect();
+      const vh = window.innerHeight || document.documentElement?.clientHeight || 700;
+      const inView = rect.bottom > vh * 0.15 && rect.top < vh * 0.85;
+      if (inView) return;
+    }
+    compEl.scrollIntoView({ behavior: 'auto', block: 'center' });
+  } catch (e) { }
+}
+
 async function handleMediaVideoComponent(compEl, ctx, meta) {
   if (isComponentComplete(compEl)) {
     return { handled: true, completed: true, manualRequired: false };
@@ -507,15 +603,19 @@ async function handleMediaVideoComponent(compEl, ctx, meta) {
 
   console.log('[ModuleWalker]', `[Video] Handling media component id=${compId} rule=${completionRule || 'default'}`);
 
-  try {
-    compEl.scrollIntoView?.({ behavior: 'auto', block: 'center' });
-  } catch (e) { }
+  // Always center video in viewport BEFORE clicking play so Adapt's IO auto-pause never fires
+  ensureMediaCenteredInViewport(compEl, true);
+  await ctx.abortableSleep(140);
+  if (ctx.shouldAbort() || isComponentComplete(compEl)) {
+    return { handled: true, completed: isComponentComplete(compEl), manualRequired: false };
+  }
 
-  // Click big play button to mount Video.js `<video>`
-  const playBtn = deepHtmlSearch(compEl, 'button.vjs-big-play-button');
+  // Click big play button to mount Video.js `<video>` (or Brightcove popup trigger)
+  const playBtn = deepHtmlSearch(compEl, 'button.vjs-big-play-button, button.brightcove-play-icon');
   if (playBtn) {
-    console.log('[ModuleWalker]', `[Video] Clicking .vjs-big-play-button (id=${compId})`);
+    console.log('[ModuleWalker]', `[Video] Clicking play button (id=${compId})`);
     safeClick(playBtn);
+    ensureMediaCenteredInViewport(compEl, false);
     await ctx.abortableSleep(220);
   }
 
@@ -542,6 +642,7 @@ async function handleMediaVideoComponent(compEl, ctx, meta) {
 
   if (video && !ctx.shouldAbort()) {
     try {
+      ensureMediaCenteredInViewport(compEl, false);
       video.muted = true;
       await safePlayVideo(video, Math.min(1200, Math.max(200, startTime + MAX_VIDEO_MS - Date.now())));
 
@@ -559,6 +660,7 @@ async function handleMediaVideoComponent(compEl, ctx, meta) {
         }
 
         if (!ctx.shouldAbort() && !isComponentComplete(compEl)) {
+          ensureMediaCenteredInViewport(compEl, false);
           if (Number.isFinite(video.duration) && video.duration > 0) {
             console.log('[ModuleWalker]', `[Video] Seeking to end (${video.duration.toFixed(1)}s, id=${compId})`);
             video.currentTime = Math.max(0, video.duration - 0.35);
@@ -573,10 +675,11 @@ async function handleMediaVideoComponent(compEl, ctx, meta) {
     }
   }
 
-  // Wait briefly for Adapt completion flag without exceeding MAX_VIDEO_MS
+  // Wait briefly for Adapt completion flag without leaving viewport or exceeding MAX_VIDEO_MS
   const settleDeadline = Math.min(Date.now() + 800, startTime + MAX_VIDEO_MS);
   while (!isComponentComplete(compEl) && Date.now() < settleDeadline) {
     if (ctx.shouldAbort()) break;
+    ensureMediaCenteredInViewport(compEl, false);
     await sleep(150);
   }
 
@@ -671,7 +774,7 @@ export async function completeModuleQuizzes(pageView, ctx) {
 
   const quizHosts = deepHtmlSearch(
     pageView,
-    'article-view.abs, mcq-view, gmcq-view, matching-view, matching-dropdown-view, object-matching-view, association-view, ordering-view, textinput-view, slider-view, adaptive-start-screen-view',
+    'article-view.abs, mcq-view, gmcq-view, simgmcq-view, simmcq-view, matching-view, matching-dropdown-view, matching-graphic-view, object-matching-view, table-dropdown-view, association-view, ordering-view, dragwords-view, fillblanks-view, textinput-view, yesno-view, slider-view, adaptive-start-screen-view',
     false,
     Infinity
   );

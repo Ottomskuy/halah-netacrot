@@ -33,15 +33,114 @@ const processedTableOptions = new WeakSet();
 const processedFillBlankOptions = new WeakSet();
 
 const handleComponentsUrl = async (url) => {
-  if (!url || typeof url !== 'string' || componentUrls.includes(url)) return;
+  if (!url || typeof url !== 'string' || componentUrls.includes(url)) return false;
   componentUrls.push(url);
   window.__meowcadComponentsLoading = true;
   try {
-    await setComponents(url);
-    suspendMain();
+    const loaded = await setComponents(url);
+    if (loaded) {
+      suspendMain();
+    } else {
+      // Allow retry if fetch returned non-OK (e.g. before language resolved)
+      const idx = componentUrls.indexOf(url);
+      if (idx !== -1) componentUrls.splice(idx, 1);
+    }
+    return loaded;
   } finally {
     window.__meowcadComponentsLoading = false;
   }
+};
+
+/**
+ * Deterministically reconstructs the Adapt `components.json` URL from the iframe hash & active language
+ * (`sgpulse.js` pattern: `<base>courses/<courseUuid>/<moduleUuid>/<lang>/components.json`),
+ * eliminating dependence on `chrome.webRequest` (immune to HTTP/memory cache & pre-opened tabs).
+ */
+export async function resolveDeterministicComponentsUrl({
+  href = window.location?.href || '',
+  hash = window.location?.hash || '',
+  search = window.location?.search || '',
+  htmlLang = document?.documentElement?.getAttribute?.('lang') || '',
+  fetchImpl = typeof fetch === 'function' ? fetch : null
+} = {}) {
+  if (!href || !hash) return null;
+
+  const isAuthoringFrame =
+    /\/authoring-resources\//i.test(href) || /^#\/courses\//i.test(hash);
+  if (!isAuthoringFrame) return null;
+
+  const rawHashPath = hash.startsWith('#') ? hash.slice(1) : hash;
+  if (!rawHashPath || !rawHashPath.includes('courses/')) return null;
+
+  let parts = rawHashPath.split('/').filter(Boolean);
+  const idIdx = parts.indexOf('id');
+  if (idIdx > 0) {
+    parts = parts.slice(0, idIdx);
+  }
+  if (parts.length < 3 || parts[0].toLowerCase() !== 'courses') {
+    return null;
+  }
+
+  let baseDirUrl;
+  let courseBaseUrl;
+  try {
+    baseDirUrl = new URL('./', href);
+    courseBaseUrl = new URL(`${parts.join('/')}/`, baseDirUrl);
+  } catch (e) {
+    return null;
+  }
+
+  const trimmedHtmlLang = (htmlLang || '').trim();
+  const queryLang = (new URLSearchParams(search || '').get('lang') || '').trim();
+
+  // Priority:
+  // 1. `<html lang>` when sgpulse has populated a full locale (e.g. "en-US", "id-ID")
+  // 2. `?lang=` query parameter on iframe URL
+  // 3. `config.json` (`_activeLanguage || _defaultLanguage`)
+  // 4. Non-placeholder `<html lang>` or fallback `'en-US'`
+  let lang = '';
+  if (trimmedHtmlLang && trimmedHtmlLang.includes('-')) {
+    lang = trimmedHtmlLang;
+  } else if (queryLang) {
+    lang = queryLang;
+  } else if (fetchImpl) {
+    try {
+      const configUrl = new URL('config.json', courseBaseUrl).href;
+      const cfgRes = await fetchImpl(configUrl);
+      if (cfgRes?.ok) {
+        const cfg = await cfgRes.json();
+        lang = (cfg?._activeLanguage || cfg?._defaultLanguage || '').trim();
+      }
+    } catch (e) { }
+  }
+
+  if (!lang) {
+    // Note: static `authoring-resources/index.html` ships with placeholder `<html lang="en">`
+    // before sgpulse overwrites it to `en-US` / `id-ID`
+    lang = trimmedHtmlLang && trimmedHtmlLang.toLowerCase() !== 'en' ? trimmedHtmlLang : 'en-US';
+  }
+
+  try {
+    return new URL(`${encodeURIComponent(lang)}/components.json`, courseBaseUrl).href;
+  } catch (e) {
+    return null;
+  }
+}
+
+let lastDeterministicHash = '';
+const tryLoadDeterministicComponents = async () => {
+  try {
+    const url = await resolveDeterministicComponentsUrl();
+    if (!url) return;
+    const loaded = await handleComponentsUrl(url);
+    if (!loaded && typeof fetch === 'function') {
+      // Fallback: if chosen lang returned 404, consult config.json for _defaultLanguage
+      const fallbackUrl = await resolveDeterministicComponentsUrl({ htmlLang: '', search: '' });
+      if (fallbackUrl && fallbackUrl !== url) {
+        await handleComponentsUrl(fallbackUrl);
+      }
+    }
+  } catch (e) { }
 };
 
 browser.runtime.onMessage.addListener((request, _sender, sendResponse) => {
@@ -51,7 +150,21 @@ browser.runtime.onMessage.addListener((request, _sender, sendResponse) => {
   }
 });
 
-// Proactively pull last cached componentsUrl for this tab in case components.json loaded before content.js booted
+// 1. Deterministic load immediately on boot + on SPA hashchange inside `/authoring-resources/`
+if (typeof window !== 'undefined') {
+  lastDeterministicHash = window.location?.hash || '';
+  tryLoadDeterministicComponents();
+
+  window.addEventListener('hashchange', () => {
+    const currentHash = window.location?.hash || '';
+    if (currentHash && currentHash !== lastDeterministicHash) {
+      lastDeterministicHash = currentHash;
+      tryLoadDeterministicComponents();
+    }
+  });
+}
+
+// 2. Fallback: proactively pull last cached componentsUrl from background.js
 if (browser?.runtime?.id) {
   try {
     browser.runtime.sendMessage(
@@ -77,7 +190,7 @@ const setComponents = async url => {
     const res = await fetch(url);
 
     if (!res.ok)
-      return;
+      return false;
 
     let rawJson = await res.json();
 
@@ -115,8 +228,10 @@ const setComponents = async url => {
     const activeComponents = components.filter(c => activeIds.has(c._id));
     components.length = 0;
     components.push(...activeComponents, ...json);
+    return true;
   } catch (e) {
     console.error(e);
+    return false;
   }
 };
 
@@ -211,13 +326,18 @@ const findAnswerInputsMatch = (document, answersLength, buttons = []) => {
   }
 };
 
-const setQuestionElements = () => {
+export const setQuestionElements = () => {
   questions.map(question => {
+    const resolveFallbackAnchor = () =>
+      question.questionDiv ||
+      deepHtmlSearch(document, `[modelid="${CSS.escape(question.id)}"]`) ||
+      null;
+
     if (question.questionType === 'basic') {
-      question.questionElement = findQuestionElement(question.questionDiv);
+      question.questionElement = findQuestionElement(question.questionDiv) || resolveFallbackAnchor();
       question.inputs = findAnswerInputsBasic(question.questionDiv, question.id, question.answersLength) || [];
     } else if (question.questionType === 'match') {
-      question.questionElement = findQuestionElement(question.questionDiv);
+      question.questionElement = findQuestionElement(question.questionDiv) || resolveFallbackAnchor();
       question.inputs = findAnswerInputsMatch(question.questionDiv, question.answersLength) || [];
     } else if (question.questionType === 'dropdownSelect') {
       setDropdownSelectQuestions(question);
@@ -473,16 +593,27 @@ const setTableDropdownQuestions = question => {
   });
 };
 
-const initClickListeners = () => {
+export const initClickListeners = () => {
   questions.forEach((question) => {
-    if (question.skip || !question.questionElement)
+    if (question.skip)
       return;
 
-    if (processedQuestionElements.has(question.questionElement))
+    const targetEl =
+      question.questionElement ||
+      question.questionDiv ||
+      (question.id ? deepHtmlSearch(document, `[modelid="${CSS.escape(question.id)}"]`) : null);
+    if (!targetEl)
       return;
-    processedQuestionElements.add(question.questionElement);
 
-    question.questionElement.addEventListener('meowcad-solve', () => {
+    if (!question.questionElement) {
+      question.questionElement = targetEl;
+    }
+
+    if (processedQuestionElements.has(targetEl))
+      return;
+    processedQuestionElements.add(targetEl);
+
+    targetEl.addEventListener('meowcad-solve', () => {
       if (question.questionType === 'basic') {
         const component = components.find(c => c._id === question.id);
         if (!component) return;

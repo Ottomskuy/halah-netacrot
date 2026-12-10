@@ -11,7 +11,23 @@ import { runAutoSolveAdvanceLoop, initSolveAllGlobalGuards, isSolveAllRunning } 
 
     initSolveAllGlobalGuards();
 
-    const QUESTION_VIEW_SELECTOR = "mcq-view, object-matching-view, association-view, ordering-view, matching-view";
+    const QUESTION_VIEW_SELECTOR = [
+        "mcq-view",
+        "gmcq-view",
+        "simgmcq-view",
+        "simmcq-view",
+        "object-matching-view",
+        "association-view",
+        "ordering-view",
+        "matching-view",
+        "matching-graphic-view",
+        "table-dropdown-view",
+        "fillblanks-view",
+        "dragwords-view",
+        "textinput-view",
+        "yesno-view",
+        "slider-view"
+    ].join(", ");
 
     /**
      * Hybrid DOM query helpers: search both Shadow DOM and Light DOM when an element has either or both.
@@ -117,7 +133,8 @@ import { runAutoSolveAdvanceLoop, initSolveAllGlobalGuards, isSolveAllRunning } 
                     const tagName = questionView.tagName.toLowerCase();
                     let type = 'MCQ';
                     if (tagName === 'object-matching-view') type = 'Matching';
-                    else if (tagName === 'matching-view') type = 'MatchingDropdownNew';
+                    else if (tagName === 'matching-view' || tagName === 'matching-graphic-view') type = 'MatchingDropdownNew';
+                    else if (tagName === 'table-dropdown-view') type = 'MatchingDropdown';
                     results.push({ type: type, element: questionView, block: block });
                 } else if (matchingDropdown) {
                     results.push({ type: 'MatchingDropdown', element: matchingDropdown, block: block });
@@ -205,19 +222,19 @@ import { runAutoSolveAdvanceLoop, initSolveAllGlobalGuards, isSolveAllRunning } 
         // Find Answers based on type (Adapt BEM + Shadow/Light DOM fallback)
         if (item.type === 'MCQ') {
             const compRoots = [searchRoot, baseView, compRoot, component].filter(Boolean);
-            let answerEls = queryAllAcrossRoots(compRoots, ".mcq__item-text-inner");
+            let answerEls = queryAllAcrossRoots(compRoots, ".mcq__item-text-inner, .gmcq__item-text-inner");
 
             if (answerEls.length === 0) {
-                answerEls = queryAllAcrossRoots(compRoots, ".mcq__item-label, .js-item-label");
+                answerEls = queryAllAcrossRoots(compRoots, ".mcq__item-label, .gmcq__item-label, .js-item-label");
             }
 
             if (answerEls.length === 0) {
-                answerEls = deepHtmlSearch(component, ".mcq__item-text-inner", false, Infinity);
+                answerEls = deepHtmlSearch(component, ".mcq__item-text-inner, .gmcq__item-text-inner", false, Infinity);
                 if (answerEls.length === 0) {
-                    answerEls = deepHtmlSearch(component, ".mcq__item-label, .js-item-label", false, Infinity);
+                    answerEls = deepHtmlSearch(component, ".mcq__item-label, .gmcq__item-label, .js-item-label", false, Infinity);
                 }
                 if (answerEls.length === 0) {
-                    answerEls = deepHtmlSearch(component, ".mcq__item, mcq-item-view", false, Infinity);
+                    answerEls = deepHtmlSearch(component, ".mcq__item, .gmcq__item, mcq-item-view", false, Infinity);
                 }
             }
 
@@ -331,18 +348,35 @@ import { runAutoSolveAdvanceLoop, initSolveAllGlobalGuards, isSolveAllRunning } 
      * UI INJECTION (Robust hybrid Light DOM & Shadow DOM)
      */
 
-    function copyToClipboard(text) {
-        if (navigator.clipboard && window.isSecureContext) {
-            return navigator.clipboard.writeText(text);
-        } else {
+    async function copyToClipboard(text) {
+        // Always prioritize Async Clipboard API (safe against Secure Exam `disableEvents()` which blocks `copy` / `execCommand`)
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+            try {
+                await navigator.clipboard.writeText(text);
+                return { ok: true };
+            } catch (err) {
+                return {
+                    ok: false,
+                    error: err?.message || 'Clipboard permission denied or blocked by browser.'
+                };
+            }
+        }
+
+        // Legacy fallback only when navigator.clipboard.writeText is unavailable
+        try {
             const textArea = document.createElement("textarea");
             textArea.value = text;
-            textArea.style.position = "fixed"; textArea.style.left = "-9999px";
+            textArea.style.position = "fixed";
+            textArea.style.left = "-9999px";
             document.body.appendChild(textArea);
             textArea.select();
             const success = document.execCommand('copy');
             textArea.remove();
-            return success ? Promise.resolve() : Promise.reject();
+            return success
+                ? { ok: true }
+                : { ok: false, error: 'Copy command blocked by page security policy.' };
+        } catch (err) {
+            return { ok: false, error: err?.message || 'Clipboard copy unavailable.' };
         }
     }
 
@@ -503,9 +537,17 @@ import { runAutoSolveAdvanceLoop, initSolveAllGlobalGuards, isSolveAllRunning } 
                 } else {
                     formatted = `${extracted.question}${imgText}${downloadText}\n\nOptions:\n${extracted.options.map((o, i) => `${String.fromCharCode(65 + i)}. ${o}`).join('\n')}`;
                 }
-                copyToClipboard(formatted).then(() => {
+                copyToClipboard(formatted).then((result) => {
                     const old = copyBtn.innerHTML;
-                    copyBtn.innerHTML = 'Copied! ✓';
+                    if (result?.ok) {
+                        copyBtn.innerHTML = 'Copied! ✓';
+                    } else {
+                        copyBtn.innerHTML = 'Copy blocked';
+                        window.meowToaster?.show(
+                            'Clipboard',
+                            result?.error || 'Izin clipboard ditolak atau diblokir oleh halaman.'
+                        );
+                    }
                     setTimeout(() => copyBtn.innerHTML = old, 2000);
                 });
             };

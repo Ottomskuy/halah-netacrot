@@ -144,10 +144,14 @@ export function getModulePercentage(moduleBtn) {
 
 export function isChapterCompleted(chapterBtn) {
   if (!chapterBtn) return false;
-  const completedImg = chapterBtn.querySelector?.(
-    '[class*="subModuleStatus"] img[alt="completed"], img[alt="completed"], img[src*="ico_completed.svg"]'
+  // Prioritize language-agnostic SVG asset filename (`ico_completed.svg`) before localized `alt` text
+  const byIconSrc = chapterBtn.querySelector?.('img[src*="ico_completed.svg"]');
+  if (byIconSrc) return true;
+
+  const byAlt = chapterBtn.querySelector?.(
+    '[class*="subModuleStatus"] img[alt="completed"], img[alt="completed"]'
   );
-  return !!completedImg;
+  return !!byAlt;
 }
 
 function isChapterActive(chapterBtn) {
@@ -471,14 +475,71 @@ function handleIncomingWorkerMessage(msg, transport = 'runtime', eventSource = n
   return false;
 }
 
+const NETACAD_HOST_REGEX = /(^|\.)netacad\.(com|net)$/i;
+
+/**
+ * Detects whether the active Course content iframe points to an external cross-origin LTI tool
+ * (e.g. NDG Linux, OpenEDG, external assessment host outside `*.netacad.com` / `*.netacad.net`).
+ */
+export function detectExternalLtiIframe() {
+  let iframes = [];
+  try {
+    const primary = Array.from(document.querySelectorAll('iframe[title="Course content"]'));
+    iframes = primary.length > 0 ? primary : Array.from(document.querySelectorAll('iframe[src]'));
+  } catch (e) {
+    return { isExternal: false };
+  }
+
+  const baseOrigin = window.location?.origin && window.location.origin !== 'null'
+    ? window.location.origin
+    : 'https://www.netacad.com';
+
+  for (const iframe of iframes) {
+    const rawSrc = (iframe.getAttribute?.('src') || iframe.src || '').trim();
+    if (!rawSrc || rawSrc === 'about:blank' || rawSrc.startsWith('javascript:')) continue;
+
+    try {
+      const parsed = new URL(rawSrc, baseOrigin);
+      if (!/^https?:$/i.test(parsed.protocol)) continue;
+      if (!NETACAD_HOST_REGEX.test(parsed.hostname)) {
+        return {
+          isExternal: true,
+          origin: parsed.origin,
+          hostname: parsed.hostname,
+          src: parsed.href
+        };
+      }
+    } catch (e) { }
+  }
+
+  return { isExternal: false };
+}
+
 /**
  * Polls PING_PAGE_WORKER every 400ms (max 8s) via direct postMessage + chrome.runtime backup
  * until the Course content iframe worker replies with PONG_PAGE_WORKER.
+ * Fast-exits immediately if the active iframe is a cross-origin external LTI tool.
  */
 export async function pingPageWorker(shortLabel, runToken) {
   const pingId = `ping-${runToken}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
   const statusPrefix = shortLabel ? `${shortLabel}: ` : '';
   activeWorkerWindow = null;
+
+  const initialExternal = detectExternalLtiIframe();
+  if (initialExternal.isExternal) {
+    const ltiMsg = `${statusPrefix}External LTI content (not supported by walker)`;
+    console.warn('[ModuleWalker]', `${ltiMsg} [${initialExternal.origin}]`);
+    updateWalkerStorage(true, ltiMsg);
+    return {
+      ok: false,
+      ready: false,
+      externalLti: true,
+      origin: initialExternal.origin,
+      workerFrameId: null,
+      workerWindow: null
+    };
+  }
+
   updateWalkerStorage(true, `${statusPrefix}Connecting iframe...`);
   console.log('[ModuleWalker]', `${statusPrefix}Connecting iframe (PING_PAGE_WORKER, pingId=${pingId})...`);
 
@@ -521,6 +582,24 @@ export async function pingPageWorker(shortLabel, runToken) {
 
     const sendPing = () => {
       if (settled || shouldAbort(runToken)) return;
+
+      // Re-check for external LTI iframe in case src updated after chapter click
+      const extCheck = detectExternalLtiIframe();
+      if (extCheck.isExternal) {
+        const ltiMsg = `${statusPrefix}External LTI content (not supported by walker)`;
+        console.warn('[ModuleWalker]', `${ltiMsg} [${extCheck.origin}]`);
+        updateWalkerStorage(true, ltiMsg);
+        finish({
+          ok: false,
+          ready: false,
+          externalLti: true,
+          origin: extCheck.origin,
+          workerFrameId: null,
+          workerWindow: null
+        });
+        return;
+      }
+
       attempts++;
       const postedCount = dispatchToIframeWorker(
         {
@@ -579,6 +658,19 @@ async function requestIframeWalk(walkId, chapterTitle, shortLabel, runToken) {
   const handshake = await pingPageWorker(shortLabel, runToken);
   if (shouldAbort(runToken) || handshake?.aborted) {
     return { walkId, aborted: true, allComplete: false, remainingCount: 0 };
+  }
+
+  if (handshake?.externalLti) {
+    const prefix = shortLabel ? `${shortLabel}: ` : '';
+    updateWalkerStorage(true, `${prefix}External LTI content (not supported by walker)`);
+    return {
+      walkId,
+      externalLti: true,
+      origin: handshake.origin,
+      handshakeFailed: true,
+      allComplete: false,
+      remainingCount: -1
+    };
   }
 
   if (!handshake?.ready) {
@@ -872,6 +964,9 @@ export async function startModuleWalker() {
 
       if (nowCompleted) {
         console.log('[ModuleWalker]', `[${shortLabel}] Completed in Course Outline!`);
+      } else if (walkRes?.externalLti) {
+        console.warn('[ModuleWalker]', `[${shortLabel}] External LTI (${walkRes.origin}) — skipping immediately.`);
+        skippedChapters.add(chapterKey);
       } else if (attempts >= MAX_CHAPTER_ATTEMPTS) {
         console.warn('[ModuleWalker]', `[${shortLabel}] Still incomplete after ${attempts} attempts — skipping.`);
         skippedChapters.add(chapterKey);

@@ -32,11 +32,37 @@ const FORBIDDEN_SELECTOR = [
   '.finish-button',
   '.btn__finish',
   '[data-action="finish"]',
+  '[data-action="end-exam"]',
+  'finalscreen-view',
+  '.finalscreen',
+  '.final-screen__btn',
   '.start-button',
   '.contentActionsMain',
   '#course-outline',
   '.launchTopBar',
   'quicknav-view'
+].join(', ');
+
+const TOOLBAR_SELECTOR = 'assessment-toolbar-view, secure-toolbar-view, adaptive-toolbar-view';
+const BLOCK_STRIP_SELECTOR = 'assessment-block-strip-view, secure-block-strip-view, adaptive-block-strip-view';
+const QUESTION_COMP_SELECTOR = [
+  'mcq-view',
+  'gmcq-view',
+  'simgmcq-view',
+  'simmcq-view',
+  'object-matching-view',
+  'association-view',
+  'ordering-view',
+  'matching-view',
+  'matching-dropdown-view',
+  'matching-graphic-view',
+  'table-dropdown-view',
+  'fillblanks-view',
+  'dragwords-view',
+  'textinput-view',
+  'yesno-view',
+  'slider-view',
+  '[sgpulse-type="component"]'
 ].join(', ');
 
 const MAX_QUESTIONS_LIMIT = 150;
@@ -235,10 +261,7 @@ export function getQuestionSignature(solveBtn) {
     ? actionBar.id.replace(/^meowcad-actions-/, '')
     : null;
 
-  const compEl = closestAcrossShadow(
-    solveBtn,
-    'mcq-view, object-matching-view, association-view, ordering-view, matching-view, matching-dropdown-view, [sgpulse-type="component"]'
-  );
+  const compEl = closestAcrossShadow(solveBtn, QUESTION_COMP_SELECTOR);
   const blockEl = closestAcrossShadow(solveBtn, 'block-view, [sgpulse-type="block"]');
 
   const compUuid =
@@ -274,49 +297,65 @@ export function getQuestionSignature(solveBtn) {
 }
 
 /**
- * Reads the currently active block UUID from NetAcad's `.abs` carousel strip (if present).
+ * Reads the currently active block UUID from NetAcad's `.abs`, Secure, or Adaptive carousel strip (if present).
  */
-function getActiveCarouselBlockId() {
-  const activePill = deepHtmlSearch(
+export function getActiveCarouselBlockId() {
+  const strips = deepHtmlSearch(document, BLOCK_STRIP_SELECTOR, false, Infinity);
+  for (const strip of Array.isArray(strips) ? strips : []) {
+    if (!strip || !strip.isConnected || isOwnedByAnotherLoadedFrame(strip)) continue;
+    const activePill = deepHtmlSearch(
+      strip,
+      'button.block-button.active-block[data-block-id], .block-button.active-block[data-block-id], [data-block-id].active-block'
+    );
+    const id = activePill?.getAttribute?.('data-block-id');
+    if (id) return id;
+  }
+
+  const fallbackPill = deepHtmlSearch(
     document,
-    'assessment-block-strip-view button.block-button.active-block[data-block-id], button.block-button.active-block[data-block-id]'
+    'button.block-button.active-block[data-block-id], .block-button.active-block[data-block-id]'
   );
-  return activePill?.getAttribute?.('data-block-id') || null;
+  return fallbackPill?.getAttribute?.('data-block-id') || null;
 }
 
 /**
- * Reads the active question counter text (e.g. "1 of 5") from `<assessment-toolbar-view>`.
+ * Reads the active question counter text (e.g. "1 of 5") from assessment / secure / adaptive toolbars.
  */
 function getQuestionCounterLabel() {
-  const label = deepHtmlSearch(
-    document,
-    'assessment-toolbar-view .question-label, .question-label-container .question-label'
-  );
-  return (label?.innerText || label?.textContent || '').replace(/\s+/g, ' ').trim();
+  const toolbars = deepHtmlSearch(document, TOOLBAR_SELECTOR, false, Infinity);
+  for (const tb of Array.isArray(toolbars) ? toolbars : []) {
+    if (!tb || !tb.isConnected || isOwnedByAnotherLoadedFrame(tb)) continue;
+    const label = deepHtmlSearch(tb, '.question-label, .question-label-container .question-label');
+    const txt = (label?.innerText || label?.textContent || '').replace(/\s+/g, ' ').trim();
+    if (txt) return txt;
+  }
+  const fallbackLabel = deepHtmlSearch(document, '.question-label-container .question-label');
+  return (fallbackLabel?.innerText || fallbackLabel?.textContent || '').replace(/\s+/g, ' ').trim();
 }
 
 /**
  * Finds the best Submit / Check button associated with a solved question (Light DOM + Shadow DOM).
+ * Supports standard `<assessment-toolbar-view>`, `<secure-toolbar-view>`, and `<adaptive-toolbar-view>`.
  * When `allowPageLevel` is false (e.g. multiple unsolved questions are already visible on the same page),
  * only searches inside the question's own component/block so page-level / final submit buttons are skipped.
  */
 export function findSubmitButtonForQuestion(solveBtn, { allowPageLevel = true } = {}) {
-  const compEl = closestAcrossShadow(
-    solveBtn,
-    'mcq-view, object-matching-view, association-view, ordering-view, matching-view, matching-dropdown-view, [sgpulse-type="component"]'
-  );
+  const compEl = closestAcrossShadow(solveBtn, QUESTION_COMP_SELECTOR);
   const blockEl = closestAcrossShadow(solveBtn, 'block-view, [sgpulse-type="block"]');
   const articleEl = allowPageLevel
     ? closestAcrossShadow(solveBtn, 'article-view, .abs__container, .article')
     : null;
 
+  const articleToolbars = articleEl ? deepHtmlSearch(articleEl, TOOLBAR_SELECTOR, false, Infinity) : [];
+  const docToolbars = allowPageLevel ? deepHtmlSearch(document, TOOLBAR_SELECTOR, false, Infinity) : [];
+
   const searchScopes = allowPageLevel
     ? [
         compEl,
         blockEl,
-        articleEl ? deepHtmlSearch(articleEl, 'assessment-toolbar-view') : null,
+        ...(Array.isArray(articleToolbars) ? articleToolbars : []),
         articleEl,
-        deepHtmlSearch(document, 'assessment-toolbar-view')
+        ...(Array.isArray(docToolbars) ? docToolbars : [])
       ].filter(Boolean)
     : [compEl, blockEl].filter(Boolean);
 
@@ -421,10 +460,13 @@ async function clickNextAdvanceIfPresent(solveBtn, runToken) {
   const articleEl = closestAcrossShadow(solveBtn, 'article-view, .abs__container, .article');
   const pageEl = closestAcrossShadow(solveBtn, 'page-view') || document;
 
+  const articleToolbars = articleEl ? deepHtmlSearch(articleEl, TOOLBAR_SELECTOR, false, Infinity) : [];
+  const docToolbars = deepHtmlSearch(document, TOOLBAR_SELECTOR, false, Infinity);
+
   const scopes = [
-    articleEl ? deepHtmlSearch(articleEl, 'assessment-toolbar-view') : null,
+    ...(Array.isArray(articleToolbars) ? articleToolbars : []),
     articleEl,
-    deepHtmlSearch(document, 'assessment-toolbar-view'),
+    ...(Array.isArray(docToolbars) ? docToolbars : []),
     pageEl
   ].filter(Boolean);
 
